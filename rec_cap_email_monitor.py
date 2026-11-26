@@ -1,455 +1,397 @@
 #!/usr/bin/env python3
-"""
-REC Networks CAP alert email monitor
-------------------------------------
-Checks the REC Networks CAP list every five minutes and emails every alert
-whose CAP Sent time is within the last two hours.
+"""GlobalEAS Central Alert Repository (CAR) CAP email monitor.
 
-First run: sends alerts from the previous two hours.
-Later runs: sends only alerts not already recorded in SQLite.
+Polls the public IPAWS-compatible Atom feed, downloads each linked CAP XML
+message, and emails new alerts from the United States. RWT alerts are ignored.
 
-Install:
-    python -m pip install playwright beautifulsoup4
-    python -m playwright install chromium
-
-Set the SMTP environment variables below before running. For Gmail, use an
-App Password (not your normal Google password).
+The CAR feed is documented at https://alerts.globaleas.org/ .
 """
 
 import os
 import re
 import time
 import json
+import hashlib
 import sqlite3
 import smtplib
 import logging
-import hashlib
+import urllib.request
+import urllib.error
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formatdate
-from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import urljoin
 
-from bs4 import BeautifulSoup
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
-
-
-# ----------------------------- Configuration -----------------------------
-
-BASE_URL = "https://recnet.com/cap/"
-# No state filter: retrieve the general alert list.
-LIST_URL = os.getenv("REC_CAP_LIST_URL", BASE_URL + "?mode=list")
-
-CHECK_EVERY_SECONDS = int(os.getenv("CHECK_EVERY_SECONDS", "300"))
+FEED_URL = os.getenv(
+    "GLOBALEAS_FEED_URL",
+    "https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/feed",
+)
+CHECK_EVERY_SECONDS = int(os.getenv("CHECK_EVERY_SECONDS", "120"))
 LOOKBACK_HOURS = float(os.getenv("LOOKBACK_HOURS", "2"))
-DATABASE_FILE = os.getenv("DATABASE_FILE", "rec_cap_alerts.sqlite3")
-HEADLESS = os.getenv("HEADLESS", "true").lower() not in ("0", "false", "no")
+DATABASE_FILE = os.getenv("DATABASE_FILE", "global_eas_alerts.sqlite3")
+REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "30"))
+USER_AGENT = os.getenv("USER_AGENT", "GlobalEAS-CAP-Email-Monitor/1.0")
 
 SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT") or "587")
 SMTP_USERNAME = os.getenv("SMTP_USERNAME", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 EMAIL_FROM = os.getenv("EMAIL_FROM", SMTP_USERNAME)
-EMAIL_TO = os.getenv("EMAIL_TO", "")  # One or more addresses, comma-separated.
-
+EMAIL_TO = os.getenv("EMAIL_TO", "")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
-
-# ------------------------------- Logging ---------------------------------
+# US state and territory FIPS codes. CAR's six-digit FIPS6 geocodes use
+# a leading zero followed by the two-digit state/territory FIPS code.
+US_FIPS = {
+    "01", "02", "04", "05", "06", "08", "09", "10", "11", "12",
+    "13", "15", "16", "17", "18", "19", "20", "21", "22", "23",
+    "24", "25", "26", "27", "28", "29", "30", "31", "32", "33",
+    "34", "35", "36", "37", "38", "39", "40", "41", "42", "44",
+    "45", "46", "47", "48", "49", "50", "51", "53", "54", "55",
+    "56", "60", "66", "69", "72", "78",
+}
 
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s %(levelname)s: %(message)s",
 )
-log = logging.getLogger("rec-cap-monitor")
+log = logging.getLogger("global-eas-monitor")
 
 
-# ------------------------------- Database --------------------------------
+def local_name(tag):
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def children(element, name):
+    return [x for x in list(element) if local_name(x.tag) == name.lower()]
+
+
+def first_text(element, name, default=""):
+    found = children(element, name)
+    if found:
+        return " ".join("".join(found[0].itertext()).split())
+    return default
+
+
+def all_text(element, name):
+    return [" ".join("".join(x.itertext()).split()) for x in children(element, name)]
+
+
+def parse_dt(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def http_get(url):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/atom+xml, application/xml, text/xml, */*",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as response:
+        return response.read()
+
 
 def init_db():
     with sqlite3.connect(DATABASE_FILE) as db:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS sent_alerts (
-                alert_id TEXT PRIMARY KEY,
-                sent_time TEXT,
-                alert_url TEXT,
-                emailed_at TEXT NOT NULL
-            )
-        """)
+        db.execute("""CREATE TABLE IF NOT EXISTS sent_alerts (
+            alert_id TEXT PRIMARY KEY,
+            sent_time TEXT,
+            alert_url TEXT,
+            emailed_at TEXT NOT NULL
+        )""")
         db.commit()
 
 
 def was_emailed(alert_id):
     with sqlite3.connect(DATABASE_FILE) as db:
-        row = db.execute(
-            "SELECT 1 FROM sent_alerts WHERE alert_id = ?", (alert_id,)
-        ).fetchone()
-    return row is not None
+        return db.execute(
+            "SELECT 1 FROM sent_alerts WHERE alert_id=?", (alert_id,)
+        ).fetchone() is not None
 
 
-def record_emailed(alert_id, sent_time, alert_url):
+def record_emailed(alert):
     with sqlite3.connect(DATABASE_FILE) as db:
         db.execute(
-            """INSERT OR IGNORE INTO sent_alerts
-               (alert_id, sent_time, alert_url, emailed_at)
-               VALUES (?, ?, ?, ?)""",
-            (
-                alert_id,
-                sent_time or "",
-                alert_url,
-                datetime.now(timezone.utc).isoformat(),
-            ),
+            "INSERT OR IGNORE INTO sent_alerts VALUES (?, ?, ?, ?)",
+            (alert["id"], alert["sent"], alert["url"], datetime.now(timezone.utc).isoformat()),
         )
         db.commit()
 
 
-# ------------------------------ CAP parsing ------------------------------
-
-def clean_text(value):
-    return re.sub(r"\s+", " ", value or "").strip()
-
-
-def parse_datetime(value):
-    """Parse common CAP/REC date representations and return aware UTC datetime."""
-    if not value:
-        return None
-    value = clean_text(value)
-    candidates = [value, value.replace("Z", "+00:00")]
-    for candidate in candidates:
-        try:
-            dt = datetime.fromisoformat(candidate)
-            if dt.tzinfo is None:
-                # CAP timestamps are normally UTC; assume UTC if no zone exists.
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc)
-        except ValueError:
-            pass
-
-    for fmt in (
-        "%Y-%m-%d %H:%M:%S",
-        "%m/%d/%Y %H:%M:%S",
-        "%m/%d/%Y %I:%M:%S %p",
-        "%b %d, %Y %H:%M:%S",
-        "%b %d, %Y %I:%M:%S %p",
-    ):
-        try:
-            return datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return None
+def feed_entries(root, feed_url):
+    entries = [e for e in root.iter() if local_name(e.tag) == "entry"]
+    output = []
+    for entry in entries:
+        links = []
+        for link in entry.iter():
+            if local_name(link.tag) != "link":
+                continue
+            href = link.attrib.get("href") or (link.text or "").strip()
+            if href:
+                links.append((link.attrib.get("rel", ""), link.attrib.get("type", ""), urljoin(feed_url, href)))
+        # Prefer a CAP/XML or related link. Fall back to any non-self link.
+        ordered = sorted(links, key=lambda x: (
+            0 if "cap+xml" in x[1].lower() or "xml" in x[1].lower() else
+            1 if x[0].lower() in ("related", "alternate", "enclosure") else
+            2 if x[0].lower() != "self" else 3
+        ))
+        link_url = next((u for rel, typ, u in ordered if rel.lower() != "self"), "")
+        entry_id = first_text(entry, "id") or link_url
+        updated = first_text(entry, "updated") or first_text(entry, "published")
+        output.append({"id": entry_id, "url": link_url, "updated": updated})
+    return output
 
 
-def alert_id_from_url(url):
-    query = parse_qs(urlparse(url).query)
-    values = query.get("alert", [])
-    if values:
-        return values[0]
-    return hashlib.sha256(url.encode("utf-8")).hexdigest()
+def parse_cap(xml_bytes, source_url, entry_id=""):
+    root = ET.fromstring(xml_bytes)
+    if local_name(root.tag) != "alert":
+        # Some feeds wrap the CAP Alert in another XML element.
+        root = next((x for x in root.iter() if local_name(x.tag) == "alert"), root)
+    sent = first_text(root, "sent")
+    sent_dt = parse_dt(sent)
+    identifier = first_text(root, "identifier") or entry_id or hashlib.sha256(xml_bytes).hexdigest()
+    event_codes = []
+    for node in children(root, "code"):
+        value_name = node.attrib.get("valueName", "")
+        value = " ".join("".join(node.itertext()).split())
+        if value:
+            event_codes.append((value_name, value))
+    # SAME event code is normally carried as a CAP code with valueName= SAME.
+    info_blocks = children(root, "info")
+    info_rows = []
+    geocodes = []
+    for info in info_blocks:
+        row = {
+            "language": first_text(info, "language"),
+            "category": all_text(info, "category"),
+            "event": first_text(info, "event"),
+            "responseType": all_text(info, "responseType"),
+            "urgency": first_text(info, "urgency"),
+            "severity": first_text(info, "severity"),
+            "certainty": first_text(info, "certainty"),
+            "effective": first_text(info, "effective"),
+            "onset": first_text(info, "onset"),
+            "expires": first_text(info, "expires"),
+            "senderName": first_text(info, "senderName"),
+            "headline": first_text(info, "headline"),
+            "description": first_text(info, "description"),
+            "instruction": first_text(info, "instruction"),
+            "web": first_text(info, "web"),
+            "contact": first_text(info, "contact"),
+            "eventCodes": [],
+            "parameters": [],
+            "areas": [],
+        }
+        for code in children(info, "eventCode"):
+            row["eventCodes"].append({
+                "valueName": first_text(code, "valueName"),
+                "value": first_text(code, "value"),
+            })
+        for param in children(info, "parameter"):
+            row["parameters"].append({
+                "valueName": first_text(param, "valueName"),
+                "value": first_text(param, "value"),
+            })
+        for area in children(info, "area"):
+            a = {
+                "areaDesc": first_text(area, "areaDesc"),
+                "polygons": all_text(area, "polygon"),
+                "circles": all_text(area, "circle"),
+                "geocodes": [],
+            }
+            for geo in children(area, "geocode"):
+                item = {"valueName": first_text(geo, "valueName"), "value": first_text(geo, "value")}
+                a["geocodes"].append(item)
+                geocodes.append(item)
+            row["areas"].append(a)
+        info_rows.append(row)
 
-
-def normalize_alert_url(href):
-    url = urljoin(BASE_URL, href)
-    parts = urlparse(url)
-    # Keep the alert identifier, but normalize the query ordering.
-    query = parse_qs(parts.query)
-    if "alert" not in query:
-        return None
-    query["mode"] = ["alert"]
-    flat = [(k, v) for k, values in query.items() for v in values]
-    return urlunparse((parts.scheme, parts.netloc, parts.path, "", urlencode(flat), ""))
-
-
-def collect_key_value_fields(soup):
-    """
-    Capture key/value information in common page layouts:
-    HTML tables, definition lists, and label/value elements.
-    Values are kept as lists so repeated fields are not discarded.
-    """
-    fields = {}
-
-    def add(key, value):
-        key, value = clean_text(key), clean_text(value)
-        if key and value:
-            fields.setdefault(key.rstrip(": "), []).append(value)
-
-    for row in soup.select("tr"):
-        cells = row.find_all(["th", "td"], recursive=False)
-        if len(cells) >= 2:
-            add(cells[0].get_text(" ", strip=True),
-                " | ".join(c.get_text(" ", strip=True) for c in cells[1:]))
-
-    for dt in soup.select("dt"):
-        dd = dt.find_next_sibling("dd")
-        if dd:
-            add(dt.get_text(" ", strip=True), dd.get_text(" ", strip=True))
-
-    # Common label/value patterns used by Bootstrap-style pages.
-    for label in soup.select("label, .label, .field-label, .key, strong, b"):
-        key = clean_text(label.get_text(" ", strip=True)).rstrip(":")
-        if not key or len(key) > 100:
-            continue
-        parent = label.parent
-        if parent:
-            value = clean_text(parent.get_text(" ", strip=True))
-            if value and value != key:
-                value = re.sub(r"^" + re.escape(key) + r"\s*:?\s*", "", value)
-                if value and len(value) < 2000:
-                    add(key, value)
-
-    return fields
-
-
-def extract_parameters(soup, fields):
-    """
-    CAP parameter blocks are often displayed as repeated parameter/value rows.
-    Preserve all rows and also pick up any field whose label contains 'parameter'.
-    """
-    parameters = []
-    for row in soup.select("tr"):
-        cells = [clean_text(c.get_text(" ", strip=True))
-                 for c in row.find_all(["th", "td"], recursive=False)]
-        if len(cells) >= 2:
-            label = cells[0].lower()
-            if "parameter" in label or "value" in label or "name" in label:
-                parameters.append(" | ".join(cells))
-
-    for key, values in fields.items():
-        if "parameter" in key.lower():
-            for value in values:
-                parameters.append(f"{key}: {value}")
-
-    # Keep order while removing exact duplicates.
-    return list(dict.fromkeys(p for p in parameters if p))
-
-
-def extract_alert_details(page, alert_url):
-    page.goto(alert_url, wait_until="domcontentloaded", timeout=45000)
-    try:
-        page.wait_for_load_state("networkidle", timeout=8000)
-    except PlaywrightTimeoutError:
-        pass
-    page.wait_for_timeout(1200)
-
-    html = page.content()
-    soup = BeautifulSoup(html, "html.parser")
-    page_text = clean_text(soup.get_text(" ", strip=True))
-    fields = collect_key_value_fields(soup)
-
-    # Also capture the document's structured data if the page embeds JSON-LD.
-    embedded_json = []
-    for tag in soup.select('script[type="application/ld+json"]'):
-        if tag.string:
-            embedded_json.append(tag.string.strip())
-
-    parameters = extract_parameters(soup, fields)
-
-    # Look for the CAP "sent" field by label. REC may render it as a table row.
-    sent_values = []
-    for key, values in fields.items():
-        if key.lower().strip() in ("sent", "sent time", "sent timestamp"):
-            sent_values.extend(values)
-
-    # Fallback: extract ISO timestamps from page text and use the first plausible one.
-    sent_dt = None
-    for value in sent_values:
-        sent_dt = parse_datetime(value)
-        if sent_dt:
-            break
-    if not sent_dt:
-        iso_candidates = re.findall(
-            r"\b20\d{2}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b",
-            page_text,
-        )
-        for candidate in iso_candidates:
-            sent_dt = parse_datetime(candidate)
-            if sent_dt:
-                break
-
-    # Best-effort headline/title.
-    title = ""
-    for selector in ("h1", "h2", ".alert-title", ".title"):
-        node = soup.select_one(selector)
-        if node:
-            title = clean_text(node.get_text(" ", strip=True))
-            if title:
-                break
-    if not title:
-        title = clean_text(soup.title.get_text()) if soup.title else "CAP Alert"
+    # In CAP v1.2, SAME event codes normally live inside info/eventCode,
+    # not in the alert-level <code> elements.
+    same_codes = [
+        item.get("value", "").upper()
+        for info in info_rows for item in info["eventCodes"]
+        if "same" in item.get("valueName", "").lower()
+    ]
+    event_code = next((v for v in same_codes if v), "")
+    if not event_code:
+        known = {"EAN", "EAT", "NIC", "NPT", "RMT", "RWT", "CEM", "LAE", "TOR", "SVR", "FFW"}
+        event_code = next((item.get("value", "").upper()
+                           for info in info_rows for item in info["eventCodes"]
+                           if item.get("value", "").upper() in known), "")
 
     return {
-        "id": alert_id_from_url(alert_url),
-        "url": alert_url,
-        "title": title,
+        "id": identifier,
+        "url": source_url,
+        "sender": first_text(root, "sender"),
+        "sent": sent,
         "sent_dt": sent_dt,
-        "sent": sent_dt.isoformat() if sent_dt else "",
-        "fields": fields,
-        "parameters": parameters,
-        "page_text": page_text,
-        "embedded_json": embedded_json,
+        "status": first_text(root, "status"),
+        "msgType": first_text(root, "msgType"),
+        "scope": first_text(root, "scope"),
+        "source": first_text(root, "source"),
+        "restriction": first_text(root, "restriction"),
+        "addresses": first_text(root, "addresses"),
+        "references": first_text(root, "references"),
+        "incidents": first_text(root, "incidents"),
+        "event_codes": event_codes,
+        "same_event_code": event_code,
+        "info": info_rows,
+        "geocodes": geocodes,
+        "raw_xml": ET.tostring(root, encoding="unicode"),
     }
 
 
-def discover_alert_urls(page):
-    page.goto(LIST_URL, wait_until="domcontentloaded", timeout=45000)
-    try:
-        page.wait_for_load_state("networkidle", timeout=10000)
-    except PlaywrightTimeoutError:
-        pass
-    page.wait_for_timeout(1500)
+def is_us_alert(alert):
+    """Require at least one recognized US FIPS6/SAME-style geographic code."""
+    for item in alert["geocodes"]:
+        value = re.sub(r"\D", "", item.get("value", ""))
+        name = item.get("valueName", "").lower()
+        if len(value) == 6 and value[0] == "0" and value[1:3] in US_FIPS:
+            return True
+        if value == "000000" and ("fips" in name or "same" in name):
+            # Common nationwide FIPS6/SAME representation.
+            return True
+        # Some providers label a five-digit county FIPS explicitly.
+        if len(value) == 5 and ("fips" in name or "same" in name) and value[:2] in US_FIPS:
+            return True
+    return False
 
-    hrefs = page.locator('a[href*="mode=alert"][href*="alert="]').evaluate_all(
-        "(els) => els.map(a => a.getAttribute('href'))"
-    )
-    urls = []
-    seen = set()
-    for href in hrefs:
-        if not href:
+
+def fetch_alerts():
+    raw_feed = http_get(FEED_URL)
+    root = ET.fromstring(raw_feed)
+    entries = feed_entries(root, FEED_URL)
+    log.info("GlobalEAS Atom feed returned %d entries.", len(entries))
+    alerts = []
+    for entry in entries:
+        if not entry["url"]:
+            log.warning("Feed entry has no linked CAP document: %s", entry["id"])
             continue
-        url = normalize_alert_url(href)
-        if url and url not in seen:
-            seen.add(url)
-            urls.append(url)
-
-    if not urls:
-        # Some page versions may link to alert detail without mode=alert.
-        hrefs = page.locator('a[href*="alert="]').evaluate_all(
-            "(els) => els.map(a => a.getAttribute('href'))"
-        )
-        for href in hrefs:
-            url = normalize_alert_url(href) if href else None
-            if url and url not in seen:
-                seen.add(url)
-                urls.append(url)
-
-    return urls
+        try:
+            cap = http_get(entry["url"])
+            alert = parse_cap(cap, entry["url"], entry["id"])
+            alerts.append(alert)
+        except Exception:
+            log.exception("Could not retrieve/parse CAP entry %s", entry["url"])
+    return alerts
 
 
-# ------------------------------- Email -----------------------------------
-
-def format_field_block(fields):
-    lines = []
-    # Put requested high-value fields first, then all remaining captured fields.
-    preferred = [
-        "Alert Type", "EAS SAME Code", "Sender", "Sent", "Sent Time",
-        "SAME Geocode", "Event", "Effective",
+def alert_lines(alert):
+    lines = [
+        f"CAP identifier: {alert['id']}",
+        f"Sender: {alert['sender']}",
+        f"Sent (UTC): {alert['sent']}",
+        f"Status: {alert['status']}",
+        f"Message type: {alert['msgType']}",
+        f"Scope: {alert['scope']}",
+        f"SAME event code: {alert['same_event_code'] or '(not present)'}",
+        f"Other CAP event codes: {json.dumps(alert['event_codes'], ensure_ascii=False)}",
+        f"Source URL: {alert['url']}",
+        "",
     ]
-    used = set()
-
-    def matching_key(wanted):
-        for key in fields:
-            if key.lower() == wanted.lower():
-                return key
-        return None
-
-    for wanted in preferred:
-        key = matching_key(wanted)
-        if key and key not in used:
-            for value in fields[key]:
-                lines.append(f"{key}: {value}")
-            used.add(key)
-
-    for key, values in fields.items():
-        if key not in used:
-            for value in values:
-                lines.append(f"{key}: {value}")
-    return "\n".join(lines) if lines else "(No key/value fields were detected on the detail page.)"
+    for i, info in enumerate(alert["info"], 1):
+        lines.extend([
+            f"INFO BLOCK {i}",
+            f"Language: {info['language']}",
+            f"Category: {', '.join(info['category'])}",
+            f"Event: {info['event']}",
+            f"Headline: {info['headline']}",
+            f"Urgency: {info['urgency']}",
+            f"Severity: {info['severity']}",
+            f"Certainty: {info['certainty']}",
+            f"Effective: {info['effective']}",
+            f"Onset: {info['onset']}",
+            f"Expires: {info['expires']}",
+            f"Sender name: {info['senderName']}",
+            f"Description: {info['description']}",
+            f"Instruction: {info['instruction']}",
+            f"Web: {info['web']}",
+            f"Contact: {info['contact']}",
+            f"Event codes: {json.dumps(info['eventCodes'], ensure_ascii=False)}",
+            f"Parameters: {json.dumps(info['parameters'], ensure_ascii=False)}",
+            f"Areas/geocodes: {json.dumps(info['areas'], ensure_ascii=False)}",
+            "",
+        ])
+    lines.extend([
+        "FULL CAP XML",
+        "------------",
+        alert["raw_xml"],
+    ])
+    return "\n".join(lines)
 
 
 def build_email(alert):
-    sent_display = alert["sent"] or "Not detected"
-    subject_title = alert["title"][:120]
+    event = next((i["event"] for i in alert["info"] if i["event"]), "CAP Alert")
+    code = alert["same_event_code"] or "No SAME code"
     msg = EmailMessage()
-    msg["Subject"] = f"REC CAP Alert: {subject_title}"
+    msg["Subject"] = f"GlobalEAS {code}: {event[:100]}"
     msg["From"] = EMAIL_FROM
     msg["To"] = EMAIL_TO
     msg["Date"] = formatdate(localtime=True)
-
-    body = [
-        "REC NETWORKS â NEW CAP ALERT",
-        "",
-        f"Alert ID: {alert['id']}",
-        f"Alert title: {alert['title']}",
-        f"Sent (UTC): {sent_display}",
-        f"Original alert: {alert['url']}",
-        "",
-        "CAP FIELDS / ALERT DETAILS",
-        "--------------------------",
-        format_field_block(alert["fields"]),
-        "",
-        "PARAMETERS (all detected entries)",
-        "----------------------------------",
-        "\n".join(alert["parameters"]) if alert["parameters"] else
-            "(No separately labeled parameter rows were detected.)",
-        "",
-        "FULL PAGE TEXT",
-        "--------------",
-        alert["page_text"] or "(No page text was extracted.)",
-    ]
-    if alert["embedded_json"]:
-        body.extend(["", "EMBEDDED STRUCTURED DATA", "------------------------"])
-        body.extend(alert["embedded_json"])
-    msg.set_content("\n".join(body))
+    msg.set_content(alert_lines(alert))
     return msg
 
 
 def send_email(alert):
-    if not (SMTP_USERNAME and SMTP_PASSWORD and EMAIL_TO):
-        raise RuntimeError(
-            "Email is not configured. Set SMTP_USERNAME, SMTP_PASSWORD, and EMAIL_TO."
-        )
-
-    message = build_email(alert)
+    msg = build_email(alert)
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as server:
         server.ehlo()
         server.starttls()
         server.ehlo()
         server.login(SMTP_USERNAME, SMTP_PASSWORD)
-        server.send_message(message)
+        server.send_message(msg)
 
 
-# ------------------------------ Main loop -------------------------------
+def check_once():
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=LOOKBACK_HOURS)
+    alerts = fetch_alerts()
+    recent = []
+    ignored_rwt = ignored_non_us = ignored_old = 0
+    for alert in alerts:
+        if alert["same_event_code"].upper() == "RWT":
+            ignored_rwt += 1
+            continue
+        if not is_us_alert(alert):
+            ignored_non_us += 1
+            continue
+        if not alert["sent_dt"] or alert["sent_dt"] < cutoff:
+            ignored_old += 1
+            continue
+        recent.append(alert)
 
-def check_once(browser):
-    page = browser.new_page()
-    try:
-        urls = discover_alert_urls(page)
-        log.info("Found %d alert detail links on the list page.", len(urls))
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=LOOKBACK_HOURS)
+    recent.sort(key=lambda a: a["sent_dt"] or datetime.min.replace(tzinfo=timezone.utc))
+    sent_count = 0
+    for alert in recent:
+        if was_emailed(alert["id"]):
+            continue
+        try:
+            send_email(alert)
+            record_emailed(alert)
+            sent_count += 1
+            log.info("Emailed %s (%s; SAME=%s).", alert["id"],
+                     next((i["event"] for i in alert["info"] if i["event"]), "CAP Alert"),
+                     alert["same_event_code"] or "unknown")
+        except Exception:
+            log.exception("Email failed for CAP alert %s; it will retry next cycle.", alert["id"])
 
-        # The newest alerts are usually first. Still inspect every link returned
-        # by the page because page ordering can change.
-        candidates = []
-        for url in urls:
-            try:
-                alert = extract_alert_details(page, url)
-                if not alert["sent_dt"]:
-                    log.warning("Could not determine CAP Sent time for alert %s; skipping.",
-                                alert["id"])
-                    continue
-                if alert["sent_dt"] < cutoff:
-                    continue
-                candidates.append(alert)
-            except Exception:
-                log.exception("Could not retrieve/parse alert page: %s", url)
-
-        candidates.sort(key=lambda a: a["sent_dt"] or datetime.min.replace(tzinfo=timezone.utc))
-
-        sent_count = 0
-        for alert in candidates:
-            if was_emailed(alert["id"]):
-                continue
-            try:
-                send_email(alert)
-                record_emailed(alert["id"], alert["sent"], alert["url"])
-                sent_count += 1
-                log.info("Emailed alert %s (%s).", alert["id"], alert["title"])
-            except Exception:
-                log.exception("Email failed for alert %s; it will be retried next cycle.",
-                              alert["id"])
-
-        log.info("Cycle complete: %d recent alerts found, %d new emails sent.",
-                 len(candidates), sent_count)
-    finally:
-        page.close()
+    log.info(
+        "Cycle complete: %d feed entries; %d recent US alerts; %d emailed; "
+        "%d RWT ignored; %d non-US/unknown-geography ignored; %d old/missing-time ignored.",
+        len(alerts), len(recent), sent_count, ignored_rwt, ignored_non_us, ignored_old,
+    )
 
 
 def main():
@@ -457,24 +399,21 @@ def main():
         raise SystemExit("Set EMAIL_TO to the destination email address(es).")
     if not SMTP_USERNAME or not SMTP_PASSWORD:
         raise SystemExit("Set SMTP_USERNAME and SMTP_PASSWORD before running.")
-
     init_db()
-    log.info("Starting REC CAP monitor. List=%s; lookback=%s hours; interval=%s sec",
-             LIST_URL, LOOKBACK_HOURS, CHECK_EVERY_SECONDS)
-
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=HEADLESS)
+    once = os.getenv("RUN_ONCE", "false").lower() in ("1", "true", "yes")
+    log.info("Starting GlobalEAS monitor. Feed=%s; lookback=%.2f hours; interval=%d sec; mode=%s",
+             FEED_URL, LOOKBACK_HOURS, CHECK_EVERY_SECONDS, "one-shot" if once else "continuous")
+    while True:
+        started = time.monotonic()
         try:
-            while True:
-                started = time.monotonic()
-                try:
-                    check_once(browser)
-                except Exception:
-                    log.exception("Monitoring cycle failed.")
-                elapsed = time.monotonic() - started
-                time.sleep(max(5, CHECK_EVERY_SECONDS - elapsed))
-        finally:
-            browser.close()
+            check_once()
+        except Exception:
+            log.exception("Monitoring cycle failed.")
+            if once:
+                raise
+        if once:
+            break
+        time.sleep(max(5, CHECK_EVERY_SECONDS - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":
