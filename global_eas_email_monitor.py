@@ -2,7 +2,7 @@
 """GlobalEAS Central Alert Repository (CAR) CAP email monitor.
 
 Polls the public IPAWS-compatible Atom feed, downloads each linked CAP XML
-message, and emails new alerts from the United States, including RWT test alerts.
+message, and emails new alerts affecting Iowa, Minnesota, or Wisconsin, including RWT test alerts.
 
 The CAR feed is documented at https://alerts.globaleas.org/ .
 """
@@ -41,16 +41,9 @@ EMAIL_FROM = os.getenv("EMAIL_FROM", SMTP_USERNAME)
 EMAIL_TO = os.getenv("EMAIL_TO", "")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
-# US state and territory FIPS codes. CAR's six-digit FIPS6 geocodes use
-# a leading zero followed by the two-digit state/territory FIPS code.
-US_FIPS = {
-    "01", "02", "04", "05", "06", "08", "09", "10", "11", "12",
-    "13", "15", "16", "17", "18", "19", "20", "21", "22", "23",
-    "24", "25", "26", "27", "28", "29", "30", "31", "32", "33",
-    "34", "35", "36", "37", "38", "39", "40", "41", "42", "44",
-    "45", "46", "47", "48", "49", "50", "51", "53", "54", "55",
-    "56", "60", "66", "69", "72", "78",
-}
+# Only alert areas with county/state FIPS geocodes for these states are included.
+# FIPS state codes: Iowa=19, Minnesota=27, Wisconsin=55.
+TARGET_STATE_FIPS = {"19": "Iowa", "27": "Minnesota", "55": "Wisconsin"}
 
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
@@ -252,19 +245,22 @@ def parse_cap(xml_bytes, source_url, entry_id=""):
     }
 
 
-def is_us_alert(alert):
-    """Require at least one recognized US FIPS6/SAME-style geographic code."""
+def is_target_state_alert(alert):
+    """Return True when at least one CAP geocode belongs to IA, MN, or WI."""
     for item in alert["geocodes"]:
         value = re.sub(r"\D", "", item.get("value", ""))
         name = item.get("valueName", "").lower()
-        if len(value) == 6 and value[0] == "0" and value[1:3] in US_FIPS:
+
+        # GlobalEAS commonly uses six-digit FIPS6 values in the form
+        # 0 + two-digit state FIPS + three-digit county code.
+        if len(value) == 6 and value[0] == "0" and value[1:3] in TARGET_STATE_FIPS:
             return True
-        if value == "000000" and ("fips" in name or "same" in name):
-            # Common nationwide FIPS6/SAME representation.
+
+        # Also accept five-digit county FIPS values when explicitly labeled
+        # as FIPS or SAME: two-digit state + three-digit county.
+        if len(value) == 5 and ("fips" in name or "same" in name) and value[:2] in TARGET_STATE_FIPS:
             return True
-        # Some providers label a five-digit county FIPS explicitly.
-        if len(value) == 5 and ("fips" in name or "same" in name) and value[:2] in US_FIPS:
-            return True
+
     return False
 
 
@@ -353,12 +349,12 @@ def check_once():
     cutoff = now - timedelta(hours=LOOKBACK_HOURS)
     alerts = fetch_alerts()
     recent = []
-    included_rwt = ignored_non_us = ignored_old = 0
+    included_rwt = ignored_other_state = ignored_old = 0
     for alert in alerts:
         if alert["same_event_code"].upper() == "RWT":
             included_rwt += 1
-        if not is_us_alert(alert):
-            ignored_non_us += 1
+        if not is_target_state_alert(alert):
+            ignored_other_state += 1
             continue
         if not alert["sent_dt"] or alert["sent_dt"] < cutoff:
             ignored_old += 1
@@ -381,9 +377,9 @@ def check_once():
             log.exception("Email failed for CAP alert %s; it will retry next cycle.", alert["id"])
 
     log.info(
-        "Cycle complete: %d feed entries; %d recent US alerts; %d emailed; "
-        "%d RWT test alerts included; %d non-US/unknown-geography ignored; %d old/missing-time ignored.",
-        len(alerts), len(recent), sent_count, included_rwt, ignored_non_us, ignored_old,
+        "Cycle complete: %d feed entries; %d recent IA/MN/WI alerts; %d emailed; "
+        "%d RWT test alerts included; %d other-state/unknown-geography ignored; %d old/missing-time ignored.",
+        len(alerts), len(recent), sent_count, included_rwt, ignored_other_state, ignored_old,
     )
 
 
@@ -394,7 +390,7 @@ def main():
         raise SystemExit("Set SMTP_USERNAME and SMTP_PASSWORD before running.")
     init_db()
     once = os.getenv("RUN_ONCE", "false").lower() in ("1", "true", "yes")
-    log.info("Starting GlobalEAS monitor. Feed=%s; lookback=%.2f hours; interval=%d sec; mode=%s",
+    log.info("Starting GlobalEAS monitor (Iowa/Minnesota/Wisconsin only). Feed=%s; lookback=%.2f hours; interval=%d sec; mode=%s",
              FEED_URL, LOOKBACK_HOURS, CHECK_EVERY_SECONDS, "one-shot" if once else "continuous")
     while True:
         started = time.monotonic()
