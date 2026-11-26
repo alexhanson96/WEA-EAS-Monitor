@@ -1,0 +1,72 @@
+
+name: GlobalEAS Alert Monitor
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: global-eas-alert-monitor
+  cancel-in-progress: false
+
+jobs:
+  check-alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-global-eas.txt
+
+      - name: Restore alert history
+        uses: actions/cache/restore@v4
+        with:
+          path: global_eas_alerts.sqlite3
+          key: global-eas-alert-history-${{ github.run_id }}
+          restore-keys: |
+            global-eas-alert-history-
+
+      - name: Check GlobalEAS alerts and email new alerts
+        env:
+          RUN_ONCE: "true"
+          LOOKBACK_HOURS: "2"
+          CHECK_EVERY_SECONDS: "300"
+          GLOBAL_EAS_FEED_URL: https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/feed
+          SMTP_HOST: smtp.gmail.com
+          SMTP_PORT: "587"
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: python -u global_eas_email_monitor.py
+
+      - name: Save updated alert history
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: global_eas_alerts.sqlite3
+          key: global-eas-alert-history-${{ github.run_id }}
+
+      - name: Upload diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: global-eas-debug-${{ github.run_id }}
+          path: global_eas_debug/
+          if-no-files-found: ignore
+          retention-days: 7
