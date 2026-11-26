@@ -2,7 +2,7 @@
 """GlobalEAS Central Alert Repository (CAR) CAP email monitor.
 
 Polls the public IPAWS-compatible Atom feed, downloads each linked CAP XML
-message, and emails new alerts from the United States. RWT alerts are ignored.
+message, and emails new alerts from the United States, including RWT test alerts.
 
 The CAR feed is documented at https://alerts.globaleas.org/ .
 """
@@ -249,7 +249,6 @@ def parse_cap(xml_bytes, source_url, entry_id=""):
         "same_event_code": event_code,
         "info": info_rows,
         "geocodes": geocodes,
-        "raw_xml": ET.tostring(root, encoding="unicode"),
     }
 
 
@@ -324,11 +323,6 @@ def alert_lines(alert):
             f"Areas/geocodes: {json.dumps(info['areas'], ensure_ascii=False)}",
             "",
         ])
-    lines.extend([
-        "FULL CAP XML",
-        "------------",
-        alert["raw_xml"],
-    ])
     return "\n".join(lines)
 
 
@@ -359,11 +353,10 @@ def check_once():
     cutoff = now - timedelta(hours=LOOKBACK_HOURS)
     alerts = fetch_alerts()
     recent = []
-    ignored_rwt = ignored_non_us = ignored_old = 0
+    included_rwt = ignored_non_us = ignored_old = 0
     for alert in alerts:
         if alert["same_event_code"].upper() == "RWT":
-            ignored_rwt += 1
-            continue
+            included_rwt += 1
         if not is_us_alert(alert):
             ignored_non_us += 1
             continue
@@ -389,8 +382,8 @@ def check_once():
 
     log.info(
         "Cycle complete: %d feed entries; %d recent US alerts; %d emailed; "
-        "%d RWT ignored; %d non-US/unknown-geography ignored; %d old/missing-time ignored.",
-        len(alerts), len(recent), sent_count, ignored_rwt, ignored_non_us, ignored_old,
+        "%d RWT test alerts included; %d non-US/unknown-geography ignored; %d old/missing-time ignored.",
+        len(alerts), len(recent), sent_count, included_rwt, ignored_non_us, ignored_old,
     )
 
 
