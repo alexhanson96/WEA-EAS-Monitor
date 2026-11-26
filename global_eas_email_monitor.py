@@ -19,8 +19,9 @@ import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from email.message import EmailMessage
-from email.utils import formatdate
+from email.utils import formataddr, formatdate
 from urllib.parse import urljoin
 
 FEED_URL = os.getenv(
@@ -322,12 +323,34 @@ def alert_lines(alert):
     return "\n".join(lines)
 
 
+def alert_state_names(alert):
+    """Return the distinct target-state names represented by CAP geocodes."""
+    found = set()
+    for item in alert["geocodes"]:
+        value = re.sub(r"\D", "", item.get("value", ""))
+        name = item.get("valueName", "").lower()
+        state_fips = None
+        if len(value) == 6 and value[0] == "0":
+            state_fips = value[1:3]
+        elif len(value) == 5 and ("fips" in name or "same" in name):
+            state_fips = value[:2]
+        if state_fips in TARGET_STATE_FIPS:
+            found.add(TARGET_STATE_FIPS[state_fips])
+    return [name for name in TARGET_STATE_FIPS.values() if name in found]
+
+
 def build_email(alert):
-    event = next((i["event"] for i in alert["info"] if i["event"]), "CAP Alert")
-    code = alert["same_event_code"] or "No SAME code"
+    code = alert["same_event_code"] or "Unknown"
+    states = alert_state_names(alert)
+    state_text = "/".join(states) if states else "State unknown"
+    if alert.get("sent_dt"):
+        issued = alert["sent_dt"].astimezone(ZoneInfo("America/Chicago"))
+        issued_text = issued.strftime("%b %-d, %Y %-I:%M %p CT")
+    else:
+        issued_text = "time unavailable"
     msg = EmailMessage()
-    msg["Subject"] = f"GlobalEAS {code}: {event[:100]}"
-    msg["From"] = EMAIL_FROM
+    msg["Subject"] = f"IPAWS Monitor - {code} - {state_text} - {issued_text}"
+    msg["From"] = formataddr(("IPAWS Monitor Project", EMAIL_FROM))
     msg["To"] = EMAIL_TO
     msg["Date"] = formatdate(localtime=True)
     msg.set_content(alert_lines(alert))
