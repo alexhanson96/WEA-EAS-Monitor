@@ -45,7 +45,7 @@ DATABASE_FILE = os.getenv("DATABASE_FILE", "rec_cap_alerts.sqlite3")
 HEADLESS = os.getenv("HEADLESS", "true").lower() not in ("0", "false", "no")
 
 SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
-SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_PORT = int(os.getenv("SMTP_PORT") or "587")
 SMTP_USERNAME = os.getenv("SMTP_USERNAME", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 EMAIL_FROM = os.getenv("EMAIL_FROM", SMTP_USERNAME)
