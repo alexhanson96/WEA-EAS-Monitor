@@ -1,0 +1,1 @@
+# Uses only Python standard-library modules; no pip dependencies required.
