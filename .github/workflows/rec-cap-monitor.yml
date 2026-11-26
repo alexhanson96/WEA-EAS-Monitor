@@ -50,8 +50,8 @@ jobs:
           RUN_ONCE: "true"
           LOOKBACK_HOURS: "2"
           CHECK_EVERY_SECONDS: "300"
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_HOST: smtp.gmail.com
+          SMTP_PORT: "587"
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
