@@ -14,9 +14,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check-alerts:
+  monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
 
     steps:
       - name: Check out repository
@@ -26,50 +25,64 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements-global-eas.txt
 
-      - name: Install Python dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-global-eas.txt
+          if [ -f requirements-global-eas.txt ]; then
+            pip install -r requirements-global-eas.txt
+          fi
 
       - name: Restore alert history
         uses: actions/cache/restore@v4
         with:
           path: global_eas_alerts.sqlite3
-          key: global-eas-alert-history-${{ github.run_id }}
+          key: global-eas-alert-history-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             global-eas-alert-history-
 
-      - name: Check GlobalEAS alerts and email new alerts
+      - name: Run IPAWS monitor
         env:
           RUN_ONCE: "true"
           LOOKBACK_HOURS: "2"
           CHECK_EVERY_SECONDS: "300"
+
           GLOBALEAS_FEED_URL: https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/feed
+
+          FEMA_EAS_ENABLED: "true"
+          FEMA_EAS_BASE_URL: https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/eas/recent/
+          FEMA_EAS_LOOKBACK_MINUTES: "25"
+
+          FEMA_WEA_ENABLED: "true"
+          FEMA_WEA_BASE_URL: https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/PublicWEA/recent/
+          FEMA_WEA_LOOKBACK_MINUTES: "25"
+
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+
           SMTP_HOST: smtp.gmail.com
           SMTP_PORT: "587"
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: python -u global_eas_email_monitor.py
 
-      - name: Save updated alert history
+          MN_ALERT_EMAIL_TO: ${{ vars.MN_ALERT_EMAIL_TO }}
+
+        run: python global_eas_email_monitor.py
+
+      - name: Save alert history
         if: always()
         uses: actions/cache/save@v4
         with:
           path: global_eas_alerts.sqlite3
-          key: global-eas-alert-history-${{ github.run_id }}
+          key: global-eas-alert-history-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Upload diagnostic logs
+      - name: Upload monitor diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: global-eas-debug-${{ github.run_id }}
-          path: global_eas_debug/
+          name: global-eas-monitor-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: diagnostics/
           if-no-files-found: ignore
           retention-days: 7
