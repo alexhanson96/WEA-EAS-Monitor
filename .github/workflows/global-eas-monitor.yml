@@ -67,7 +67,7 @@ jobs:
 
           LOG_LEVEL: INFO
 
-        run: python rec_cap_email_monitor.py
+        run: python global_eas_email_monitor.py
 
       - name: Save alert database
         if: always()
@@ -80,7 +80,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ipa ws-monitor-diagnostics-${{ github.run_number }}
+          name: ipaws-monitor-diagnostics-${{ github.run_number }}
           path: diagnostics/
           if-no-files-found: ignore
           retention-days: 7
