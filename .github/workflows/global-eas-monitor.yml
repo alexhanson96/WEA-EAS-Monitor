@@ -41,25 +41,35 @@ jobs:
           restore-keys: |
             global-eas-alert-history-
 
-      - name: Run IPAWS monitor
+      - name: Run IPAWS and NWS monitor
         env:
           RUN_ONCE: "true"
           LOOKBACK_HOURS: "2"
           CHECK_EVERY_SECONDS: "300"
 
+          # GlobalEAS
           GLOBALEAS_FEED_URL: https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/feed
 
+          # FEMA IPAWS EAS
           FEMA_EAS_ENABLED: "true"
           FEMA_EAS_BASE_URL: https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/eas/recent/
           FEMA_EAS_LOOKBACK_MINUTES: "25"
 
+          # FEMA PublicWEA
           FEMA_WEA_ENABLED: "true"
           FEMA_WEA_BASE_URL: https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/PublicWEA/recent/
           FEMA_WEA_LOOKBACK_MINUTES: "25"
 
+          # NOAA / National Weather Service non-weather products
+          NWS_ENABLED: "true"
+          NWS_PRODUCT_LOOKBACK_MINUTES: "180"
+          NWS_PRODUCT_LIMIT: "20"
+
+          # GitHub run information
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
 
+          # Email configuration
           SMTP_HOST: smtp.gmail.com
           SMTP_PORT: "587"
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
@@ -67,6 +77,7 @@ jobs:
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
 
+          # Additional Minnesota recipient
           MN_ALERT_EMAIL_TO: ${{ vars.MN_ALERT_EMAIL_TO }}
 
         run: python global_eas_email_monitor.py
