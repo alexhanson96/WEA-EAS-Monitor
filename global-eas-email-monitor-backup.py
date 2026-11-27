@@ -1,59 +1,121 @@
 #!/usr/bin/env python3
-"""GlobalEAS Central Alert Repository (CAR) CAP email monitor.
+"""
+GlobalEAS + FEMA IPAWS EAS + FEMA PublicWEA CAP Email Monitor.
 
-Polls the public IPAWS-compatible Atom feed, downloads each linked CAP XML
-message, and emails new alerts affecting Iowa, Minnesota, Wisconsin, Michigan, North Dakota, or South Dakota, including RWT test alerts.
+Monitors GlobalEAS CAR, FEMA IPAWS EAS, and FEMA PublicWEA.
+All 50 U.S. states are considered. Non-RWT alerts require a recognized
+U.S. state geocode. RWT alerts are included only when explicitly statewide.
 
-The CAR feed is documented at https://alerts.globaleas.org/ .
+Delivery:
+  - Every qualifying alert goes to EMAIL_TO (the existing primary address).
+  - Qualifying alerts affecting Minnesota also go to MN_ALERT_EMAIL_TO.
+  - Primary and Minnesota deliveries are tracked independently in SQLite.
+
+Duplicate handling:
+  - CAP identifier is the cross-feed deduplication key.
+  - FEMA CAP details are preferred when the same identifier appears in FEMA
+    and GlobalEAS; all matching source names remain in the email body.
+
+Logging:
+  - One concise INFO log line is written for every unique alert discovered,
+    including alerts ignored by geography, RWT, age, or duplicate filters.
+  - Log lines include event code, state, CAP area descriptions, issued time,
+    sources, and the processing decision.
+
+The FEMA channel feeds do not prove that an EAS participant aired an alert
+or that a WEA carrier delivered it to a handset.
 """
 
 import os
 import re
 import time
-import json
 import hashlib
 import sqlite3
 import smtplib
 import logging
 import urllib.request
-import urllib.error
 import xml.etree.ElementTree as ET
+
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate
 from urllib.parse import urljoin
 
-FEED_URL = os.getenv(
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+GLOBALEAS_FEED_URL = os.getenv(
     "GLOBALEAS_FEED_URL",
     "https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/feed",
 )
+
+FEMA_EAS_ENABLED = os.getenv("FEMA_EAS_ENABLED", "true").lower() in (
+    "1", "true", "yes"
+)
+FEMA_EAS_BASE_URL = os.getenv(
+    "FEMA_EAS_BASE_URL",
+    "https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/eas/recent/",
+)
+FEMA_EAS_LOOKBACK_MINUTES = int(
+    os.getenv("FEMA_EAS_LOOKBACK_MINUTES", "25")
+)
+
+FEMA_WEA_ENABLED = os.getenv("FEMA_WEA_ENABLED", "true").lower() in (
+    "1", "true", "yes"
+)
+FEMA_WEA_BASE_URL = os.getenv(
+    "FEMA_WEA_BASE_URL",
+    "https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/PublicWEA/recent/",
+)
+FEMA_WEA_LOOKBACK_MINUTES = int(
+    os.getenv("FEMA_WEA_LOOKBACK_MINUTES", "25")
+)
+
 CHECK_EVERY_SECONDS = int(os.getenv("CHECK_EVERY_SECONDS", "120"))
 LOOKBACK_HOURS = float(os.getenv("LOOKBACK_HOURS", "2"))
 DATABASE_FILE = os.getenv("DATABASE_FILE", "global_eas_alerts.sqlite3")
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "30"))
-USER_AGENT = os.getenv("USER_AGENT", "GlobalEAS-CAP-Email-Monitor/1.0")
+USER_AGENT = os.getenv(
+    "USER_AGENT", "GlobalEAS-FEMA-EAS-WEA-CAP-Email-Monitor/4.0"
+)
 
 SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT") or "587")
 SMTP_USERNAME = os.getenv("SMTP_USERNAME", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 EMAIL_FROM = os.getenv("EMAIL_FROM", SMTP_USERNAME)
-EMAIL_TO = os.getenv("EMAIL_TO", "")
+EMAIL_TO = os.getenv("EMAIL_TO", "").strip()
+
+# Optional additional recipient for Minnesota alerts only.
+# Configure MN_ALERT_EMAIL_TO as a GitHub Actions repository variable
+# (or secret, if preferred). This does not replace EMAIL_TO.
+MN_ALERT_EMAIL_TO = os.getenv("MN_ALERT_EMAIL_TO", "").strip()
+
+GITHUB_RUN_NUMBER = os.getenv("GITHUB_RUN_NUMBER", "Unavailable")
+GITHUB_RUN_ATTEMPT = os.getenv("GITHUB_RUN_ATTEMPT", "Unavailable")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
-# Only alert areas with county/state FIPS geocodes for these states are included.
-# RWTs are included only when issued by a recognizable state-level agency or
-# when the CAP geocodes explicitly cover an entire monitored state.
-# FIPS state codes: Iowa=19, Minnesota=27, Wisconsin=55, Michigan=26,
-# North Dakota=38, South Dakota=46.
-TARGET_STATE_FIPS = {
-    "19": "Iowa",
-    "27": "Minnesota",
-    "55": "Wisconsin",
-    "26": "Michigan",
-    "38": "North Dakota",
-    "46": "South Dakota",
+US_STATE_FIPS = {
+    "01": "Alabama", "02": "Alaska", "04": "Arizona",
+    "05": "Arkansas", "06": "California", "08": "Colorado",
+    "09": "Connecticut", "10": "Delaware", "12": "Florida",
+    "13": "Georgia", "15": "Hawaii", "16": "Idaho",
+    "17": "Illinois", "18": "Indiana", "19": "Iowa",
+    "20": "Kansas", "21": "Kentucky", "22": "Louisiana",
+    "23": "Maine", "24": "Maryland", "25": "Massachusetts",
+    "26": "Michigan", "27": "Minnesota", "28": "Mississippi",
+    "29": "Missouri", "30": "Montana", "31": "Nebraska",
+    "32": "Nevada", "33": "New Hampshire", "34": "New Jersey",
+    "35": "New Mexico", "36": "New York", "37": "North Carolina",
+    "38": "North Dakota", "39": "Ohio", "40": "Oklahoma",
+    "41": "Oregon", "42": "Pennsylvania", "44": "Rhode Island",
+    "45": "South Carolina", "46": "South Dakota", "47": "Tennessee",
+    "48": "Texas", "49": "Utah", "50": "Vermont",
+    "51": "Virginia", "53": "Washington", "54": "West Virginia",
+    "55": "Wisconsin", "56": "Wyoming",
 }
 
 logging.basicConfig(
@@ -62,6 +124,10 @@ logging.basicConfig(
 )
 log = logging.getLogger("global-eas-monitor")
 
+
+# ------------------------------------------------------------
+# XML / TIME HELPERS
+# ------------------------------------------------------------
 
 def local_name(tag):
     return tag.rsplit("}", 1)[-1].lower()
@@ -79,7 +145,8 @@ def first_text(element, name, default=""):
 
 
 def all_text(element, name):
-    return [" ".join("".join(x.itertext()).split()) for x in children(element, name)]
+    return [" ".join("".join(x.itertext()).split())
+            for x in children(element, name)]
 
 
 def parse_dt(value):
@@ -94,6 +161,15 @@ def parse_dt(value):
         return None
 
 
+def format_local_time(value):
+    dt = value if isinstance(value, datetime) else parse_dt(value)
+    if not dt:
+        return "time unavailable"
+    return dt.astimezone(ZoneInfo("America/Chicago")).strftime(
+        "%b %d, %Y %I:%M:%S %p CT"
+    )
+
+
 def http_get(url):
     req = urllib.request.Request(
         url,
@@ -106,14 +182,30 @@ def http_get(url):
         return response.read()
 
 
+# ------------------------------------------------------------
+# SQLITE TRACKING
+# ------------------------------------------------------------
+
 def init_db():
     with sqlite3.connect(DATABASE_FILE) as db:
-        db.execute("""CREATE TABLE IF NOT EXISTS sent_alerts (
-            alert_id TEXT PRIMARY KEY,
-            sent_time TEXT,
-            alert_url TEXT,
-            emailed_at TEXT NOT NULL
-        )""")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS sent_alerts (
+                alert_id TEXT PRIMARY KEY,
+                sent_time TEXT,
+                alert_url TEXT,
+                emailed_at TEXT NOT NULL
+            )
+        """)
+        # Separate delivery ledger allows Minnesota delivery to be retried
+        # without resending an alert already delivered to the primary address.
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS sent_deliveries (
+                alert_id TEXT NOT NULL,
+                recipient_key TEXT NOT NULL,
+                emailed_at TEXT NOT NULL,
+                PRIMARY KEY (alert_id, recipient_key)
+            )
+        """)
         db.commit()
 
 
@@ -128,10 +220,34 @@ def record_emailed(alert):
     with sqlite3.connect(DATABASE_FILE) as db:
         db.execute(
             "INSERT OR IGNORE INTO sent_alerts VALUES (?, ?, ?, ?)",
-            (alert["id"], alert["sent"], alert["url"], datetime.now(timezone.utc).isoformat()),
+            (
+                alert["id"], alert["sent"], alert["url"],
+                datetime.now(timezone.utc).isoformat(),
+            ),
         )
         db.commit()
 
+
+def was_delivered(alert_id, recipient_key):
+    with sqlite3.connect(DATABASE_FILE) as db:
+        return db.execute(
+            "SELECT 1 FROM sent_deliveries WHERE alert_id=? AND recipient_key=?",
+            (alert_id, recipient_key),
+        ).fetchone() is not None
+
+
+def record_delivery(alert_id, recipient_key):
+    with sqlite3.connect(DATABASE_FILE) as db:
+        db.execute(
+            "INSERT OR IGNORE INTO sent_deliveries VALUES (?, ?, ?)",
+            (alert_id, recipient_key, datetime.now(timezone.utc).isoformat()),
+        )
+        db.commit()
+
+
+# ------------------------------------------------------------
+# ATOM FEED PARSING
+# ------------------------------------------------------------
 
 def feed_entries(root, feed_url):
     entries = [e for e in root.iter() if local_name(e.tag) == "entry"]
@@ -143,44 +259,63 @@ def feed_entries(root, feed_url):
                 continue
             href = link.attrib.get("href") or (link.text or "").strip()
             if href:
-                links.append((link.attrib.get("rel", ""), link.attrib.get("type", ""), urljoin(feed_url, href)))
-        # Prefer a CAP/XML or related link. Fall back to any non-self link.
-        ordered = sorted(links, key=lambda x: (
-            0 if "cap+xml" in x[1].lower() or "xml" in x[1].lower() else
-            1 if x[0].lower() in ("related", "alternate", "enclosure") else
-            2 if x[0].lower() != "self" else 3
-        ))
-        link_url = next((u for rel, typ, u in ordered if rel.lower() != "self"), "")
+                links.append((
+                    link.attrib.get("rel", ""),
+                    link.attrib.get("type", ""),
+                    urljoin(feed_url, href),
+                ))
+        ordered = sorted(
+            links,
+            key=lambda x: (
+                0 if ("cap+xml" in x[1].lower() or "xml" in x[1].lower())
+                else 1 if x[0].lower() in ("related", "alternate", "enclosure")
+                else 2 if x[0].lower() != "self" else 3
+            ),
+        )
+        link_url = next(
+            (u for rel, typ, u in ordered if rel.lower() != "self"), ""
+        )
         entry_id = first_text(entry, "id") or link_url
         updated = first_text(entry, "updated") or first_text(entry, "published")
         output.append({"id": entry_id, "url": link_url, "updated": updated})
     return output
 
 
+# ------------------------------------------------------------
+# CAP MESSAGE PARSING
+# ------------------------------------------------------------
+
 def parse_cap(xml_bytes, source_url, entry_id=""):
     root = ET.fromstring(xml_bytes)
     if local_name(root.tag) != "alert":
-        # Some feeds wrap the CAP Alert in another XML element.
-        root = next((x for x in root.iter() if local_name(x.tag) == "alert"), root)
+        root = next(
+            (x for x in root.iter() if local_name(x.tag) == "alert"), root
+        )
+
     sent = first_text(root, "sent")
     sent_dt = parse_dt(sent)
-    identifier = first_text(root, "identifier") or entry_id or hashlib.sha256(xml_bytes).hexdigest()
+    identifier = (
+        first_text(root, "identifier")
+        or entry_id
+        or hashlib.sha256(xml_bytes).hexdigest()
+    )
+
     event_codes = []
     for node in children(root, "code"):
         value_name = node.attrib.get("valueName", "")
         value = " ".join("".join(node.itertext()).split())
         if value:
             event_codes.append((value_name, value))
-    # SAME event code is normally carried as a CAP code with valueName= SAME.
-    info_blocks = children(root, "info")
+
     info_rows = []
     geocodes = []
-    for info in info_blocks:
+    for info in children(root, "info"):
         row = {
             "language": first_text(info, "language"),
             "category": all_text(info, "category"),
             "event": first_text(info, "event"),
             "responseType": all_text(info, "responseType"),
+            "audience": first_text(info, "audience"),
             "urgency": first_text(info, "urgency"),
             "severity": first_text(info, "severity"),
             "certainty": first_text(info, "certainty"),
@@ -196,7 +331,9 @@ def parse_cap(xml_bytes, source_url, entry_id=""):
             "eventCodes": [],
             "parameters": [],
             "areas": [],
+            "resources": [],
         }
+
         for code in children(info, "eventCode"):
             row["eventCodes"].append({
                 "valueName": first_text(code, "valueName"),
@@ -208,32 +345,55 @@ def parse_cap(xml_bytes, source_url, entry_id=""):
                 "value": first_text(param, "value"),
             })
         for area in children(info, "area"):
-            a = {
+            area_row = {
                 "areaDesc": first_text(area, "areaDesc"),
                 "polygons": all_text(area, "polygon"),
                 "circles": all_text(area, "circle"),
                 "geocodes": [],
             }
             for geo in children(area, "geocode"):
-                item = {"valueName": first_text(geo, "valueName"), "value": first_text(geo, "value")}
-                a["geocodes"].append(item)
+                item = {
+                    "valueName": first_text(geo, "valueName"),
+                    "value": first_text(geo, "value"),
+                }
+                area_row["geocodes"].append(item)
                 geocodes.append(item)
-            row["areas"].append(a)
+            row["areas"].append(area_row)
+
+        # Keep useful resource metadata, but omit embedded dereference payloads.
+        for resource in children(info, "resource"):
+            resource_row = {
+                "resourceDesc": first_text(resource, "resourceDesc"),
+                "mimeType": first_text(resource, "mimeType"),
+                "size": first_text(resource, "size"),
+                "uri": first_text(resource, "uri"),
+                "digest": first_text(resource, "digest"),
+            }
+            if any(resource_row.values()):
+                row["resources"].append(resource_row)
         info_rows.append(row)
 
-    # In CAP v1.2, SAME event codes normally live inside info/eventCode,
-    # not in the alert-level <code> elements.
     same_codes = [
         item.get("value", "").upper()
-        for info in info_rows for item in info["eventCodes"]
+        for info in info_rows
+        for item in info["eventCodes"]
         if "same" in item.get("valueName", "").lower()
     ]
     event_code = next((v for v in same_codes if v), "")
     if not event_code:
-        known = {"EAN", "EAT", "NIC", "NPT", "RMT", "RWT", "CEM", "LAE", "TOR", "SVR", "FFW"}
-        event_code = next((item.get("value", "").upper()
-                           for info in info_rows for item in info["eventCodes"]
-                           if item.get("value", "").upper() in known), "")
+        known = {
+            "EAN", "EAT", "NIC", "NPT", "RMT", "RWT",
+            "CEM", "LAE", "TOR", "SVR", "FFW",
+        }
+        event_code = next(
+            (
+                item.get("value", "").upper()
+                for info in info_rows
+                for item in info["eventCodes"]
+                if item.get("value", "").upper() in known
+            ),
+            "",
+        )
 
     return {
         "id": identifier,
@@ -247,172 +407,397 @@ def parse_cap(xml_bytes, source_url, entry_id=""):
         "source": first_text(root, "source"),
         "restriction": first_text(root, "restriction"),
         "addresses": first_text(root, "addresses"),
+        "note": first_text(root, "note"),
         "references": first_text(root, "references"),
         "incidents": first_text(root, "incidents"),
         "event_codes": event_codes,
         "same_event_code": event_code,
         "info": info_rows,
         "geocodes": geocodes,
+        "sources": [],
     }
 
 
+# ------------------------------------------------------------
+# GEOGRAPHIC FILTERING
+# ------------------------------------------------------------
+
 def geocode_state_and_county(item):
-    """Decode supported CAP FIPS/SAME geocodes into (state FIPS, county FIPS)."""
     value = re.sub(r"\D", "", item.get("value", ""))
     name = item.get("valueName", "").lower()
-
-    # GlobalEAS commonly uses six-digit FIPS6 values: 0 + state + county.
     if len(value) == 6 and value[0] == "0":
         return value[1:3], value[3:6]
-
-    # Five-digit county FIPS/SAME values: state + county.
     if len(value) == 5 and ("fips" in name or "same" in name):
         return value[:2], value[2:5]
-
+    if len(value) == 2 and ("fips" in name or "same" in name):
+        return value, None
     return None, None
 
 
-def is_target_state_alert(alert):
-    """Return True when at least one CAP geocode belongs to a monitored state."""
+def alert_state_names(alert):
+    found = set()
     for item in alert["geocodes"]:
         state_fips, _county_fips = geocode_state_and_county(item)
-        if state_fips in TARGET_STATE_FIPS:
-            return True
-    return False
+        if state_fips in US_STATE_FIPS:
+            found.add(US_STATE_FIPS[state_fips])
+    return [name for name in US_STATE_FIPS.values() if name in found]
 
 
-def is_statewide_target_alert(alert):
-    """Return True when a CAP geocode explicitly targets a whole monitored state."""
+def is_us_state_alert(alert):
+    return bool(alert_state_names(alert))
+
+
+def is_statewide_us_alert(alert):
     for item in alert["geocodes"]:
         state_fips, county_fips = geocode_state_and_county(item)
-        if state_fips in TARGET_STATE_FIPS and county_fips == "000":
+        if state_fips in US_STATE_FIPS and (
+            county_fips is None or county_fips == "000"
+        ):
             return True
     return False
 
 
-def is_state_agency_alert(alert):
-    """Heuristically identify alerts issued by a monitored state's government agency."""
-    text = " ".join([
-        alert.get("sender", ""),
-        alert.get("source", ""),
-        *(info.get("senderName", "") for info in alert.get("info", [])),
-    ]).lower()
-
-    # Require both a monitored-state name/abbreviation and a government or
-    # public-safety agency indicator to avoid treating generic 'state' text
-    # as proof that the sender is a state agency.
-    state_names = (
-        "iowa", "minnesota", "wisconsin", "michigan",
-        "north dakota", "south dakota",
-    )
-    agency_terms = (
-        "state of", "state emergency", "emergency management",
-        "homeland security", "department of public safety",
-        "state patrol", "state police", "governor's office",
-        "governorâs office", "department of", "division of emergency",
-    )
-    has_state = any(name in text for name in state_names)
-    has_agency = any(term in text for term in agency_terms)
-    return has_state and has_agency
+def is_rwt_alert(alert):
+    if (alert.get("same_event_code") or "").strip().upper() == "RWT":
+        return True
+    for info in alert.get("info", []):
+        for code in info.get("eventCodes", []):
+            if code.get("value", "").strip().upper() == "RWT":
+                return True
+    return False
 
 
 def should_include_alert(alert):
-    """Apply normal state filtering, with stricter rules for RWT messages."""
-    if not is_target_state_alert(alert):
+    if not is_us_state_alert(alert):
         return False
-    if (alert.get("same_event_code") or "").upper() != "RWT":
-        return True
-    return is_statewide_target_alert(alert) or is_state_agency_alert(alert)
+    if is_rwt_alert(alert):
+        return is_statewide_us_alert(alert)
+    return True
 
 
-def fetch_alerts():
-    raw_feed = http_get(FEED_URL)
+def alert_area_descriptions(alert):
+    descriptions = []
+    for info in alert.get("info", []):
+        for area in info.get("areas", []):
+            desc = " ".join((area.get("areaDesc") or "").split())
+            # Some CAP messages put only SAME/FIPS codes in areaDesc while
+            # listing county names in the narrative description. Prefer that
+            # narrative as the readable location in the GitHub log.
+            if (
+                not desc
+                or "location codes:" in desc.lower()
+                or re.fullmatch(r"[0-9,\\s]+", desc)
+            ):
+                desc = " ".join((info.get("description") or "").split())
+            if desc and desc not in descriptions:
+                descriptions.append(desc)
+    return descriptions
+
+
+def alert_log_location(alert):
+    states = alert_state_names(alert)
+    state_text = "/".join(states) if states else "state unknown"
+    areas = alert_area_descriptions(alert)
+    if areas:
+        area_text = " | ".join(areas)
+        if len(area_text) > 260:
+            area_text = area_text[:257] + "..."
+    else:
+        area_text = "county/area unavailable"
+    return f"{state_text}; area={area_text}"
+
+
+def is_minnesota_alert(alert):
+    return "Minnesota" in alert_state_names(alert)
+
+
+# ------------------------------------------------------------
+# FEED RETRIEVAL
+# ------------------------------------------------------------
+
+def fetch_global_eas_alerts():
+    raw_feed = http_get(GLOBALEAS_FEED_URL)
     root = ET.fromstring(raw_feed)
-    entries = feed_entries(root, FEED_URL)
+    entries = feed_entries(root, GLOBALEAS_FEED_URL)
     log.info("GlobalEAS Atom feed returned %d entries.", len(entries))
     alerts = []
     for entry in entries:
         if not entry["url"]:
-            log.warning("Feed entry has no linked CAP document: %s", entry["id"])
+            log.warning(
+                "GlobalEAS entry has no linked CAP document: %s", entry["id"]
+            )
             continue
         try:
             cap = http_get(entry["url"])
             alert = parse_cap(cap, entry["url"], entry["id"])
+            alert["sources"] = ["GlobalEAS"]
             alerts.append(alert)
         except Exception:
-            log.exception("Could not retrieve/parse CAP entry %s", entry["url"])
+            log.exception(
+                "Could not retrieve/parse GlobalEAS CAP entry %s", entry["url"]
+            )
     return alerts
 
 
+def fetch_fema_cap_feed(feed_name, base_url, lookback_minutes):
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(minutes=lookback_minutes)
+    timestamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+    feed_url = base_url.rstrip("/") + "/" + timestamp
+    log.info("Requesting FEMA %s alerts since %s.", feed_name, timestamp)
+
+    raw = http_get(feed_url)
+    root = ET.fromstring(raw)
+    if local_name(root.tag) == "alert":
+        alert_nodes = [root]
+    else:
+        alert_nodes = [
+            node for node in root.iter() if local_name(node.tag) == "alert"
+        ]
+
+    alerts = []
+    for node in alert_nodes:
+        try:
+            xml_bytes = ET.tostring(
+                node, encoding="utf-8", xml_declaration=True
+            )
+            alert = parse_cap(xml_bytes, feed_url)
+            alert["sources"] = [f"FEMA {feed_name}"]
+            alerts.append(alert)
+        except Exception:
+            log.exception("Could not parse a CAP alert returned by FEMA %s.", feed_name)
+
+    log.info("FEMA %s returned %d CAP alert(s).", feed_name, len(alerts))
+    return alerts
+
+
+def fetch_fema_eas_alerts():
+    if not FEMA_EAS_ENABLED:
+        log.info("FEMA EAS feed is disabled.")
+        return []
+    return fetch_fema_cap_feed(
+        "EAS", FEMA_EAS_BASE_URL, FEMA_EAS_LOOKBACK_MINUTES
+    )
+
+
+def fetch_fema_wea_alerts():
+    if not FEMA_WEA_ENABLED:
+        log.info("FEMA WEA feed is disabled.")
+        return []
+    return fetch_fema_cap_feed(
+        "WEA", FEMA_WEA_BASE_URL, FEMA_WEA_LOOKBACK_MINUTES
+    )
+
+
+# ------------------------------------------------------------
+# COMBINE / DEDUPLICATE
+# ------------------------------------------------------------
+
+def fetch_all_alerts():
+    collected = []
+    source_successes = 0
+    source_failures = 0
+    sources_to_fetch = []
+
+    if FEMA_EAS_ENABLED:
+        sources_to_fetch.append(("FEMA EAS", fetch_fema_eas_alerts))
+    if FEMA_WEA_ENABLED:
+        sources_to_fetch.append(("FEMA WEA", fetch_fema_wea_alerts))
+    sources_to_fetch.append(("GlobalEAS", fetch_global_eas_alerts))
+
+    for source_name, fetch_function in sources_to_fetch:
+        try:
+            collected.extend(fetch_function())
+            source_successes += 1
+        except Exception:
+            source_failures += 1
+            log.exception("%s feed retrieval failed.", source_name)
+
+    if source_successes == 0:
+        raise RuntimeError(
+            "All enabled alert sources failed. No feeds could be retrieved."
+        )
+
+    combined = {}
+
+    def is_fema_record(alert):
+        return any(
+            source.startswith("FEMA ")
+            for source in alert.get("sources", [])
+        )
+
+    for alert in collected:
+        alert_id = alert["id"]
+        if alert_id not in combined:
+            combined[alert_id] = alert
+            continue
+
+        existing = combined[alert_id]
+        all_sources = list(existing.get("sources", []))
+        for source in alert.get("sources", []):
+            if source not in all_sources:
+                all_sources.append(source)
+
+        if is_fema_record(alert) and not is_fema_record(existing):
+            preferred = dict(alert)
+            preferred["sources"] = all_sources
+            combined[alert_id] = preferred
+        else:
+            existing["sources"] = all_sources
+            if not existing.get("url") and alert.get("url"):
+                existing["url"] = alert["url"]
+
+    log.info(
+        "Combined feed results: %d retrieved records; %d unique CAP "
+        "identifiers; %d source failures.",
+        len(collected), len(combined), source_failures,
+    )
+    return list(combined.values())
+
+
+# ------------------------------------------------------------
+# EMAIL FORMATTING / DELIVERY
+# ------------------------------------------------------------
+
+def _add_email_field(lines, label, value):
+    if value is None:
+        return
+    if isinstance(value, (list, tuple, set)):
+        value = ", ".join(
+            str(item).strip()
+            for item in value
+            if item is not None and str(item).strip()
+        )
+    value = str(value).strip()
+    if value:
+        lines.append(f"{label}: {value}")
+
+
+def _format_code_items(items):
+    rendered = []
+    for item in items or []:
+        if isinstance(item, dict):
+            name = str(item.get("valueName", "")).strip()
+            value = str(item.get("value", "")).strip()
+        else:
+            try:
+                name, value = item
+                name, value = str(name).strip(), str(value).strip()
+            except (TypeError, ValueError):
+                continue
+        if name or value:
+            rendered.append(f"{name}: {value}" if name else value)
+    return "; ".join(rendered)
+
+
 def alert_lines(alert):
-    lines = [
-        f"CAP identifier: {alert['id']}",
-        f"Sender: {alert['sender']}",
-        f"Sent (UTC): {alert['sent']}",
-        f"Status: {alert['status']}",
-        f"Message type: {alert['msgType']}",
-        f"Scope: {alert['scope']}",
-        f"SAME event code: {alert['same_event_code'] or '(not present)'}",
-        f"Other CAP event codes: {json.dumps(alert['event_codes'], ensure_ascii=False)}",
-        f"Source URL: {alert['url']}",
-        "",
-    ]
-    for i, info in enumerate(alert["info"], 1):
-        lines.extend([
-            f"INFO BLOCK {i}",
-            f"Language: {info['language']}",
-            f"Category: {', '.join(info['category'])}",
-            f"Event: {info['event']}",
-            f"Headline: {info['headline']}",
-            f"Urgency: {info['urgency']}",
-            f"Severity: {info['severity']}",
-            f"Certainty: {info['certainty']}",
-            f"Effective: {info['effective']}",
-            f"Onset: {info['onset']}",
-            f"Expires: {info['expires']}",
-            f"Sender name: {info['senderName']}",
-            f"Description: {info['description']}",
-            f"Instruction: {info['instruction']}",
-            f"Web: {info['web']}",
-            f"Contact: {info['contact']}",
-            f"Event codes: {json.dumps(info['eventCodes'], ensure_ascii=False)}",
-            f"Parameters: {json.dumps(info['parameters'], ensure_ascii=False)}",
-            f"Areas/geocodes: {json.dumps(info['areas'], ensure_ascii=False)}",
-            "",
-        ])
+    source_text = ", ".join(alert.get("sources", [])) or "Unknown"
+    lines = ["IPAWS ALERT", "===========", ""]
+    _add_email_field(lines, "Monitoring source(s)", source_text)
+    lines.extend(["", "ALERT DETAILS", "-------------"])
+    for label, key in (
+        ("CAP identifier", "id"),
+        ("Sender", "sender"),
+        ("Sent (UTC)", "sent"),
+        ("Status", "status"),
+        ("Message type", "msgType"),
+        ("Scope", "scope"),
+        ("Source", "source"),
+        ("Restriction", "restriction"),
+        ("Addresses", "addresses"),
+        ("Note", "note"),
+        ("References", "references"),
+        ("Incidents", "incidents"),
+        ("SAME event code", "same_event_code"),
+    ):
+        _add_email_field(lines, label, alert.get(key))
+
+    _add_email_field(
+        lines, "Other CAP codes", _format_code_items(alert.get("event_codes", []))
+    )
+    _add_email_field(lines, "CAP document", alert.get("url"))
+
+    for i, info in enumerate(alert.get("info", []), 1):
+        lines.extend(["", f"ALERT INFORMATION {i}", "--------------------"])
+        for label, key in (
+            ("Language", "language"),
+            ("Category", "category"),
+            ("Event", "event"),
+            ("Response type", "responseType"),
+            ("Audience", "audience"),
+            ("Headline", "headline"),
+            ("Urgency", "urgency"),
+            ("Severity", "severity"),
+            ("Certainty", "certainty"),
+            ("Effective", "effective"),
+            ("Onset", "onset"),
+            ("Expires", "expires"),
+            ("Sender name", "senderName"),
+            ("Description", "description"),
+            ("Instruction", "instruction"),
+            ("Web", "web"),
+            ("Contact", "contact"),
+        ):
+            _add_email_field(lines, label, info.get(key))
+
+        _add_email_field(
+            lines, "Event codes", _format_code_items(info.get("eventCodes", []))
+        )
+        _add_email_field(
+            lines, "Parameters", _format_code_items(info.get("parameters", []))
+        )
+
+        areas = info.get("areas", [])
+        for area_index, area in enumerate(areas, 1):
+            area_label = "Area" if len(areas) == 1 else f"Area {area_index}"
+            _add_email_field(lines, area_label, area.get("areaDesc"))
+            _add_email_field(
+                lines, "Geocodes", _format_code_items(area.get("geocodes", []))
+            )
+            _add_email_field(
+                lines, "Polygons", "; ".join(area.get("polygons", []) or [])
+            )
+            _add_email_field(
+                lines, "Circles", "; ".join(area.get("circles", []) or [])
+            )
+
+        for resource_index, resource in enumerate(info.get("resources", []), 1):
+            lines.extend(["", f"RESOURCE {resource_index}"])
+            _add_email_field(lines, "Description", resource.get("resourceDesc"))
+            _add_email_field(lines, "MIME type", resource.get("mimeType"))
+            _add_email_field(lines, "Size (bytes)", resource.get("size"))
+            _add_email_field(lines, "URI", resource.get("uri"))
+            _add_email_field(lines, "Digest", resource.get("digest"))
+
+    lines.extend(["", "MONITOR DIAGNOSTICS", "-------------------"])
+    _add_email_field(lines, "GitHub Actions run", f"#{GITHUB_RUN_NUMBER}")
+    _add_email_field(lines, "Run attempt", GITHUB_RUN_ATTEMPT)
     return "\n".join(lines)
 
 
-def alert_state_names(alert):
-    """Return the distinct target-state names represented by CAP geocodes."""
-    found = set()
-    for item in alert["geocodes"]:
-        state_fips, _county_fips = geocode_state_and_county(item)
-        if state_fips in TARGET_STATE_FIPS:
-            found.add(TARGET_STATE_FIPS[state_fips])
-    return [name for name in TARGET_STATE_FIPS.values() if name in found]
-
-
-def build_email(alert):
-    code = alert["same_event_code"] or "Unknown"
+def build_email(alert, recipient):
+    code = alert.get("same_event_code") or "Unknown"
     states = alert_state_names(alert)
     state_text = "/".join(states) if states else "State unknown"
-    if alert.get("sent_dt"):
-        issued = alert["sent_dt"].astimezone(ZoneInfo("America/Chicago"))
-        issued_text = issued.strftime("%b %-d, %Y %-I:%M %p CT")
-    else:
-        issued_text = "time unavailable"
+    issued_text = (
+        alert["sent_dt"].astimezone(ZoneInfo("America/Chicago")).strftime(
+            "%b %d, %Y %I:%M %p CT"
+        )
+        if alert.get("sent_dt") else "time unavailable"
+    )
+
     msg = EmailMessage()
+    # Source is intentionally omitted from the subject; it remains in the body.
     msg["Subject"] = f"IPAWS Monitor - {code} - {state_text} - {issued_text}"
     msg["From"] = formataddr(("IPAWS Monitor Project", EMAIL_FROM))
-    msg["To"] = EMAIL_TO
+    msg["To"] = recipient
     msg["Date"] = formatdate(localtime=True)
     msg.set_content(alert_lines(alert))
     return msg
 
 
-def send_email(alert):
-    msg = build_email(alert)
+def send_email(alert, recipient):
+    msg = build_email(alert, recipient)
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as server:
         server.ehlo()
         server.starttls()
@@ -421,59 +806,187 @@ def send_email(alert):
         server.send_message(msg)
 
 
-def check_once():
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(hours=LOOKBACK_HOURS)
-    alerts = fetch_alerts()
-    recent = []
-    included_rwt = ignored_rwt_county = ignored_other_state = ignored_old = 0
-    for alert in alerts:
-        if not is_target_state_alert(alert):
-            ignored_other_state += 1
-            continue
-        if not should_include_alert(alert):
-            ignored_rwt_county += 1
-            continue
-        if (alert.get("same_event_code") or "").upper() == "RWT":
-            included_rwt += 1
-        if not alert["sent_dt"] or alert["sent_dt"] < cutoff:
-            ignored_old += 1
-            continue
-        recent.append(alert)
+# ------------------------------------------------------------
+# PER-ALERT LOGGING
+# ------------------------------------------------------------
 
-    recent.sort(key=lambda a: a["sent_dt"] or datetime.min.replace(tzinfo=timezone.utc))
-    sent_count = 0
-    for alert in recent:
-        if was_emailed(alert["id"]):
-            continue
-        try:
-            send_email(alert)
-            record_emailed(alert)
-            sent_count += 1
-            log.info("Emailed %s (%s; SAME=%s).", alert["id"],
-                     next((i["event"] for i in alert["info"] if i["event"]), "CAP Alert"),
-                     alert["same_event_code"] or "unknown")
-        except Exception:
-            log.exception("Email failed for CAP alert %s; it will retry next cycle.", alert["id"])
-
+def log_alert_discovery(alert, decision):
+    sources = "+".join(alert.get("sources", [])) or "unknown"
+    event = alert.get("same_event_code") or "unknown"
+    location = alert_log_location(alert)
+    issued = format_local_time(alert.get("sent_dt") or alert.get("sent"))
     log.info(
-        "Cycle complete: %d feed entries; %d recent six-state alerts; %d emailed; "
-        "%d statewide/state-agency RWTs included; %d county/local RWTs ignored; "
-        "%d other-state/unknown-geography ignored; %d old/missing-time ignored.",
-        len(alerts), len(recent), sent_count, included_rwt, ignored_rwt_county,
-        ignored_other_state, ignored_old,
+        "ALERT FOUND | type=%s | %s | issued=%s | source=%s | "
+        "CAP=%s | decision=%s",
+        event, location, issued, sources, alert.get("id", "unknown"), decision,
     )
 
 
+# ------------------------------------------------------------
+# MONITORING CYCLE
+# ------------------------------------------------------------
+
+def check_once():
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=LOOKBACK_HOURS)
+    alerts = fetch_all_alerts()
+
+    recent = []
+    included_rwt = 0
+    ignored_rwt_county = 0
+    ignored_other_geography = 0
+    ignored_old = 0
+    already_primary = 0
+    emailed_primary = 0
+    emailed_mn = 0
+    mn_pending = 0
+
+    global_eas_count = sum(
+        1 for a in alerts if "GlobalEAS" in a.get("sources", [])
+    )
+    fema_eas_count = sum(
+        1 for a in alerts if "FEMA EAS" in a.get("sources", [])
+    )
+    fema_wea_count = sum(
+        1 for a in alerts if "FEMA WEA" in a.get("sources", [])
+    )
+    combined_source_count = sum(
+        1 for a in alerts if len(a.get("sources", [])) > 1
+    )
+
+    # Log every unique CAP record, including ones excluded by filters.
+    for alert in alerts:
+        if not is_us_state_alert(alert):
+            ignored_other_geography += 1
+            log_alert_discovery(alert, "IGNORED - no recognized U.S. state geocode")
+            continue
+
+        if is_rwt_alert(alert):
+            if not is_statewide_us_alert(alert):
+                ignored_rwt_county += 1
+                log_alert_discovery(alert, "IGNORED - county/local RWT (not statewide)")
+                continue
+            included_rwt += 1
+
+        if not alert.get("sent_dt") or alert["sent_dt"] < cutoff:
+            ignored_old += 1
+            log_alert_discovery(alert, "IGNORED - older than LOOKBACK_HOURS or missing issue time")
+            continue
+
+        recent.append(alert)
+
+    recent.sort(
+        key=lambda a: a.get("sent_dt")
+        or datetime.min.replace(tzinfo=timezone.utc)
+    )
+
+    for alert in recent:
+        alert_id = alert["id"]
+        is_mn = is_minnesota_alert(alert)
+
+        # Preserve the existing primary delivery behavior.
+        if was_emailed(alert_id):
+            already_primary += 1
+            primary_decision = "primary already sent"
+        else:
+            try:
+                send_email(alert, EMAIL_TO)
+                record_emailed(alert)
+                emailed_primary += 1
+                primary_decision = "primary emailed"
+            except Exception:
+                log.exception(
+                    "Primary email failed for CAP alert %s; it will retry.",
+                    alert_id,
+                )
+                primary_decision = "PRIMARY EMAIL FAILED - will retry"
+
+        # MN copy is tracked independently. If primary delivery succeeded
+        # previously but MN delivery did not, the MN copy can still be sent.
+        mn_decision = "not Minnesota"
+        if is_mn and MN_ALERT_EMAIL_TO:
+            recipient_key = MN_ALERT_EMAIL_TO.casefold()
+            if MN_ALERT_EMAIL_TO.casefold() == EMAIL_TO.casefold():
+                mn_decision = "MN address matches primary; no second copy"
+            elif was_delivered(alert_id, recipient_key):
+                mn_decision = "MN copy already sent"
+            else:
+                mn_pending += 1
+                try:
+                    send_email(alert, MN_ALERT_EMAIL_TO)
+                    record_delivery(alert_id, recipient_key)
+                    emailed_mn += 1
+                    mn_decision = "MN copy emailed"
+                except Exception:
+                    log.exception(
+                        "Minnesota email failed for CAP alert %s; it will retry.",
+                        alert_id,
+                    )
+                    mn_decision = "MN EMAIL FAILED - will retry"
+        elif is_mn:
+            mn_decision = "Minnesota alert; MN_ALERT_EMAIL_TO not configured"
+
+        if primary_decision == "primary already sent":
+            overall = primary_decision
+        else:
+            overall = primary_decision
+        if is_mn:
+            overall += "; " + mn_decision
+
+        log_alert_discovery(alert, overall)
+
+    log.info(
+        "Cycle complete: %d unique CAP alerts; %d recent qualifying alerts; "
+        "%d primary emails sent; %d Minnesota copies sent; "
+        "%d GlobalEAS records; %d FEMA EAS records; %d FEMA WEA records; "
+        "%d found in multiple feeds; %d statewide RWTs included; "
+        "%d county/local RWTs ignored; %d other-state/unknown-geography ignored; "
+        "%d old/missing-time ignored; %d already sent to primary; "
+        "%d Minnesota copies pending/attempted.",
+        len(alerts), len(recent), emailed_primary, emailed_mn,
+        global_eas_count, fema_eas_count, fema_wea_count,
+        combined_source_count, included_rwt, ignored_rwt_county,
+        ignored_other_geography, ignored_old, already_primary, mn_pending,
+    )
+
+
+# ------------------------------------------------------------
+# MAIN
+# ------------------------------------------------------------
+
 def main():
     if not EMAIL_TO:
-        raise SystemExit("Set EMAIL_TO to the destination email address(es).")
+        raise SystemExit("Set EMAIL_TO to the primary destination email address.")
     if not SMTP_USERNAME or not SMTP_PASSWORD:
         raise SystemExit("Set SMTP_USERNAME and SMTP_PASSWORD before running.")
+    if FEMA_EAS_LOOKBACK_MINUTES < 1:
+        raise SystemExit("FEMA_EAS_LOOKBACK_MINUTES must be at least 1.")
+    if FEMA_WEA_LOOKBACK_MINUTES < 1:
+        raise SystemExit("FEMA_WEA_LOOKBACK_MINUTES must be at least 1.")
+
     init_db()
     once = os.getenv("RUN_ONCE", "false").lower() in ("1", "true", "yes")
-    log.info("Starting GlobalEAS monitor (IA/MN/WI/MI/ND/SD; RWT limited to statewide or state-agency tests). Feed=%s; lookback=%.2f hours; interval=%d sec; mode=%s",
-             FEED_URL, LOOKBACK_HOURS, CHECK_EVERY_SECONDS, "one-shot" if once else "continuous")
+
+    log.info(
+        "Starting GlobalEAS + FEMA EAS + FEMA WEA monitor "
+        "(all 50 U.S. states; statewide RWTs included; county/local RWTs excluded). "
+        "GlobalEAS=%s; FEMA_EAS=%s; FEMA_EAS_LOOKBACK_MINUTES=%d; "
+        "FEMA_WEA=%s; FEMA_WEA_LOOKBACK_MINUTES=%d; "
+        "lookback=%.2f hours; interval=%d sec; mode=%s; "
+        "MN recipient=%s; GitHub Run=#%s; Attempt=%s",
+        GLOBALEAS_FEED_URL,
+        "enabled" if FEMA_EAS_ENABLED else "disabled",
+        FEMA_EAS_LOOKBACK_MINUTES,
+        "enabled" if FEMA_WEA_ENABLED else "disabled",
+        FEMA_WEA_LOOKBACK_MINUTES,
+        LOOKBACK_HOURS,
+        CHECK_EVERY_SECONDS,
+        "one-shot" if once else "continuous",
+        "configured" if MN_ALERT_EMAIL_TO else "not configured",
+        GITHUB_RUN_NUMBER,
+        GITHUB_RUN_ATTEMPT,
+    )
+
     while True:
         started = time.monotonic()
         try:
