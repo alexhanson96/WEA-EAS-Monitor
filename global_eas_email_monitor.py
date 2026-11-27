@@ -101,6 +101,11 @@ SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 EMAIL_FROM = os.getenv("EMAIL_FROM", SMTP_USERNAME)
 EMAIL_TO = os.getenv("EMAIL_TO", "")
 
+# GitHub Actions run identification.
+# These values are supplied by the workflow environment.
+GITHUB_RUN_NUMBER = os.getenv("GITHUB_RUN_NUMBER", "Unavailable")
+GITHUB_RUN_ATTEMPT = os.getenv("GITHUB_RUN_ATTEMPT", "Unavailable")
+
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 
@@ -879,6 +884,15 @@ def alert_lines(alert):
             "",
         ])
 
+    # Append GitHub Actions run identification at the very bottom.
+    lines.extend([
+        "",
+        "----------------------------------------",
+        "MONITOR DIAGNOSTICS",
+        f"GitHub Actions Run: #{GITHUB_RUN_NUMBER}",
+        f"Run Attempt: {GITHUB_RUN_ATTEMPT}",
+    ])
+
     return "\n".join(lines)
 
 
@@ -1096,13 +1110,16 @@ def main():
         "county/local RWTs excluded). "
         "GlobalEAS=%s; FEMA_WEA=%s; "
         "FEMA_WEA_LOOKBACK_MINUTES=%d; "
-        "lookback=%.2f hours; interval=%d sec; mode=%s",
+        "lookback=%.2f hours; interval=%d sec; mode=%s; "
+        "GitHub Run=#%s; Attempt=%s",
         GLOBALEAS_FEED_URL,
         "enabled" if FEMA_WEA_ENABLED else "disabled",
         FEMA_WEA_LOOKBACK_MINUTES,
         LOOKBACK_HOURS,
         CHECK_EVERY_SECONDS,
         "one-shot" if once else "continuous",
+        GITHUB_RUN_NUMBER,
+        GITHUB_RUN_ATTEMPT,
     )
 
     while True:
