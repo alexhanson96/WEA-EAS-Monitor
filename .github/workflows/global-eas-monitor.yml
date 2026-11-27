@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: global-eas-alert-monitor
+  group: globaleas-alert-monitor
   cancel-in-progress: false
 
 jobs:
@@ -28,72 +28,59 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
           if [ -f requirements-global-eas.txt ]; then
             pip install -r requirements-global-eas.txt
           fi
 
-      - name: Restore alert history
+      - name: Restore alert database
         uses: actions/cache/restore@v4
         with:
           path: global_eas_alerts.sqlite3
-          key: global-eas-alert-history-${{ github.run_id }}-${{ github.run_attempt }}
+          key: globaleas-db-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            global-eas-alert-history-
+            globaleas-db-
 
-      - name: Run IPAWS and NWS monitor
+      - name: Run IPAWS monitor
         env:
           RUN_ONCE: "true"
+          CHECK_EVERY_SECONDS: "120"
           LOOKBACK_HOURS: "2"
-          CHECK_EVERY_SECONDS: "300"
 
-          # GlobalEAS
           GLOBALEAS_FEED_URL: https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/feed
 
-          # FEMA IPAWS EAS
           FEMA_EAS_ENABLED: "true"
           FEMA_EAS_BASE_URL: https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/eas/recent/
           FEMA_EAS_LOOKBACK_MINUTES: "25"
 
-          # FEMA PublicWEA
           FEMA_WEA_ENABLED: "true"
           FEMA_WEA_BASE_URL: https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/PublicWEA/recent/
           FEMA_WEA_LOOKBACK_MINUTES: "25"
 
-          # NOAA / National Weather Service non-weather products
-          NWS_ENABLED: "true"
-          NWS_PRODUCT_LOOKBACK_MINUTES: "180"
-          NWS_PRODUCT_LIMIT: "20"
-
-          # GitHub run information
-          GITHUB_RUN_NUMBER: ${{ github.run_number }}
-          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
-
-          # Email configuration
           SMTP_HOST: smtp.gmail.com
           SMTP_PORT: "587"
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_FROM: ${{ secrets.SMTP_USERNAME }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
 
-          # Additional Minnesota recipient
           MN_ALERT_EMAIL_TO: ${{ vars.MN_ALERT_EMAIL_TO }}
 
-        run: python global_eas_email_monitor.py
+          LOG_LEVEL: INFO
 
-      - name: Save alert history
+        run: python rec_cap_email_monitor.py
+
+      - name: Save alert database
         if: always()
         uses: actions/cache/save@v4
         with:
           path: global_eas_alerts.sqlite3
-          key: global-eas-alert-history-${{ github.run_id }}-${{ github.run_attempt }}
+          key: globaleas-db-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Upload monitor diagnostics
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: global-eas-monitor-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          name: ipa ws-monitor-diagnostics-${{ github.run_number }}
           path: diagnostics/
           if-no-files-found: ignore
           retention-days: 7
