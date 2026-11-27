@@ -1,11 +1,11 @@
-
 #!/usr/bin/env python3
 """
-GlobalEAS + FEMA PublicWEA CAP Email Monitor.
+GlobalEAS + FEMA IPAWS EAS + FEMA PublicWEA CAP Email Monitor.
 
 Monitors:
   1. GlobalEAS Central Alert Repository (CAR)
-  2. FEMA IPAWS PublicWEA feed
+  2. FEMA IPAWS EAS feed
+  3. FEMA IPAWS PublicWEA feed
 
 Geographic coverage:
   - All 50 U.S. states.
@@ -16,15 +16,17 @@ Alert filtering:
   - County/local RWTs: excluded.
 
 Duplicate handling:
-  - CAP identifiers are used to deduplicate alerts across both feeds.
-  - If an alert appears in both feeds during the same cycle, it generates
-    one email identifying both sources.
+  - CAP identifiers are used to deduplicate alerts across all feeds.
+  - If an alert appears in multiple feeds during the same cycle, it generates
+    one email identifying every source that carried it.
 
-FEMA PublicWEA endpoint:
-  https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/PublicWEA/recent/
+FEMA endpoints:
+  EAS:      https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/eas/recent/
+  PublicWEA:https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/PublicWEA/recent/
 
-The FEMA endpoint returns WEA-qualified CAP messages, not the final
-CMAC-formatted messages delivered to cellular carriers.
+The FEMA feeds provide channel-qualified CAP messages. Their presence does
+not confirm that an EAS participant aired the alert or that a WEA carrier
+delivered it to a handset.
 """
 
 import os
@@ -55,6 +57,21 @@ GLOBALEAS_FEED_URL = os.getenv(
     "https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/feed",
 )
 
+# FEMA IPAWS EAS-only feed.
+FEMA_EAS_ENABLED = os.getenv(
+    "FEMA_EAS_ENABLED",
+    "true"
+).lower() in ("1", "true", "yes")
+
+FEMA_EAS_BASE_URL = os.getenv(
+    "FEMA_EAS_BASE_URL",
+    "https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/eas/recent/",
+)
+
+FEMA_EAS_LOOKBACK_MINUTES = int(
+    os.getenv("FEMA_EAS_LOOKBACK_MINUTES", "25")
+)
+
 # FEMA WEA-only feed.
 FEMA_WEA_ENABLED = os.getenv(
     "FEMA_WEA_ENABLED",
@@ -66,8 +83,6 @@ FEMA_WEA_BASE_URL = os.getenv(
     "https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/PublicWEA/recent/",
 )
 
-# FEMA's recent endpoint has a configurable maximum retrieval window.
-# Use a 25-minute overlap with a normal 5-minute GitHub schedule.
 FEMA_WEA_LOOKBACK_MINUTES = int(
     os.getenv("FEMA_WEA_LOOKBACK_MINUTES", "25")
 )
@@ -91,7 +106,7 @@ REQUEST_TIMEOUT = int(
 
 USER_AGENT = os.getenv(
     "USER_AGENT",
-    "GlobalEAS-FEMA-WEA-CAP-Email-Monitor/2.0"
+    "GlobalEAS-FEMA-EAS-WEA-CAP-Email-Monitor/3.0"
 )
 
 SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
@@ -102,7 +117,6 @@ EMAIL_FROM = os.getenv("EMAIL_FROM", SMTP_USERNAME)
 EMAIL_TO = os.getenv("EMAIL_TO", "")
 
 # GitHub Actions run identification.
-# These values are supplied by the workflow environment.
 GITHUB_RUN_NUMBER = os.getenv("GITHUB_RUN_NUMBER", "Unavailable")
 GITHUB_RUN_ATTEMPT = os.getenv("GITHUB_RUN_ATTEMPT", "Unavailable")
 
@@ -448,7 +462,6 @@ def parse_cap(xml_bytes, source_url, entry_id=""):
 
         info_rows.append(row)
 
-    # SAME event codes normally live inside info/eventCode.
     same_codes = [
         item.get("value", "").upper()
         for info in info_rows
@@ -522,19 +535,14 @@ def geocode_state_and_county(item):
 
     name = item.get("valueName", "").lower()
 
-    # Six-digit FIPS6:
-    # leading 0 + two-digit state + three-digit county.
     if len(value) == 6 and value[0] == "0":
         return value[1:3], value[3:6]
 
-    # Five-digit county FIPS/SAME:
-    # two-digit state + three-digit county.
     if len(value) == 5 and (
         "fips" in name or "same" in name
     ):
         return value[:2], value[2:5]
 
-    # Two-digit state FIPS or SAME state-only code.
     if len(value) == 2 and (
         "fips" in name or "same" in name
     ):
@@ -669,50 +677,31 @@ def fetch_global_eas_alerts():
 
 
 # ------------------------------------------------------------
-# FEMA PUBLIC WEA FEED
+# FEMA EAS AND PUBLIC WEA FEEDS
 # ------------------------------------------------------------
 
-def fetch_fema_wea_alerts():
+def fetch_fema_cap_feed(feed_name, base_url, lookback_minutes):
     """
-    Retrieve WEA-qualified CAP messages directly from FEMA.
+    Retrieve CAP messages from one FEMA channel-specific recent feed.
 
-    FEMA's recent endpoint returns an alerts XML document containing
-    one or more CAP alert elements.
-
-    The timestamp is UTC and is intentionally overlapped between
-    monitoring cycles to reduce the chance of missing messages.
+    The timestamp is UTC and is overlapped between monitoring cycles.
     """
-
-    if not FEMA_WEA_ENABLED:
-        log.info("FEMA WEA feed is disabled.")
-        return []
 
     now = datetime.now(timezone.utc)
+    since = now - timedelta(minutes=lookback_minutes)
 
-    since = now - timedelta(
-        minutes=FEMA_WEA_LOOKBACK_MINUTES
-    )
-
-    timestamp = since.strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
-
-    feed_url = (
-        FEMA_WEA_BASE_URL.rstrip("/")
-        + "/"
-        + timestamp
-    )
+    timestamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+    feed_url = base_url.rstrip("/") + "/" + timestamp
 
     log.info(
-        "Requesting FEMA PublicWEA alerts since %s.",
+        "Requesting FEMA %s alerts since %s.",
+        feed_name,
         timestamp
     )
 
     raw = http_get(feed_url)
     root = ET.fromstring(raw)
 
-    # FEMA can return an <alerts> wrapper containing multiple
-    # <alert> elements, or an individual <alert> document.
     if local_name(root.tag) == "alert":
         alert_nodes = [root]
     else:
@@ -736,21 +725,46 @@ def fetch_fema_wea_alerts():
                 feed_url
             )
 
-            alert["sources"] = ["FEMA WEA"]
-
+            alert["sources"] = [f"FEMA {feed_name}"]
             alerts.append(alert)
 
         except Exception:
             log.exception(
-                "Could not parse a CAP alert returned by FEMA WEA."
+                "Could not parse a CAP alert returned by FEMA %s.",
+                feed_name
             )
 
     log.info(
-        "FEMA PublicWEA returned %d CAP alert(s).",
+        "FEMA %s returned %d CAP alert(s).",
+        feed_name,
         len(alerts)
     )
 
     return alerts
+
+
+def fetch_fema_eas_alerts():
+    if not FEMA_EAS_ENABLED:
+        log.info("FEMA EAS feed is disabled.")
+        return []
+
+    return fetch_fema_cap_feed(
+        "EAS",
+        FEMA_EAS_BASE_URL,
+        FEMA_EAS_LOOKBACK_MINUTES
+    )
+
+
+def fetch_fema_wea_alerts():
+    if not FEMA_WEA_ENABLED:
+        log.info("FEMA WEA feed is disabled.")
+        return []
+
+    return fetch_fema_cap_feed(
+        "WEA",
+        FEMA_WEA_BASE_URL,
+        FEMA_WEA_LOOKBACK_MINUTES
+    )
 
 
 # ------------------------------------------------------------
@@ -759,39 +773,45 @@ def fetch_fema_wea_alerts():
 
 def fetch_all_alerts():
     """
-    Fetch both sources independently.
+    Fetch all enabled sources independently.
 
-    A failure of one source does not prevent the other source
-    from being processed.
-
-    Alerts sharing the same CAP identifier are combined so
-    only one email is generated for the same alert.
+    A failure of one source does not prevent the others from being
+    processed. Alerts sharing a CAP identifier are combined.
     """
 
     collected = []
     source_successes = 0
     source_failures = 0
 
-    # FEMA first so a message appearing in both feeds is
-    # identified as FEMA WEA in the combined source list.
+    # FEMA feeds first, then GlobalEAS. This order is also reflected
+    # in the source list and the email subject.
+    sources_to_fetch = []
+
+    if FEMA_EAS_ENABLED:
+        sources_to_fetch.append(
+            ("FEMA EAS", fetch_fema_eas_alerts)
+        )
+
     if FEMA_WEA_ENABLED:
+        sources_to_fetch.append(
+            ("FEMA WEA", fetch_fema_wea_alerts)
+        )
+
+    sources_to_fetch.append(
+        ("GlobalEAS", fetch_global_eas_alerts)
+    )
+
+    for source_name, fetch_function in sources_to_fetch:
         try:
-            collected.extend(fetch_fema_wea_alerts())
+            collected.extend(fetch_function())
             source_successes += 1
         except Exception:
             source_failures += 1
-            log.exception("FEMA PublicWEA feed retrieval failed.")
-
-    try:
-        collected.extend(fetch_global_eas_alerts())
-        source_successes += 1
-    except Exception:
-        source_failures += 1
-        log.exception("GlobalEAS feed retrieval failed.")
+            log.exception("%s feed retrieval failed.", source_name)
 
     if source_successes == 0:
         raise RuntimeError(
-            "Both alert sources failed. No feeds could be retrieved."
+            "All enabled alert sources failed. No feeds could be retrieved."
         )
 
     combined = {}
@@ -805,12 +825,10 @@ def fetch_all_alerts():
 
         existing = combined[alert_id]
 
-        # Preserve all source labels.
         for source in alert.get("sources", []):
             if source not in existing["sources"]:
                 existing["sources"].append(source)
 
-        # Preserve the first usable CAP URL.
         if not existing.get("url") and alert.get("url"):
             existing["url"] = alert["url"]
 
@@ -884,7 +902,6 @@ def alert_lines(alert):
             "",
         ])
 
-    # Append GitHub Actions run identification at the very bottom.
     lines.extend([
         "",
         "----------------------------------------",
@@ -903,13 +920,12 @@ def build_email(alert):
     state_text = "/".join(states) if states else "State unknown"
 
     sources = alert.get("sources", [])
-
-    if "FEMA WEA" in sources and "GlobalEAS" in sources:
-        source_label = "FEMA WEA + GlobalEAS"
-    elif "FEMA WEA" in sources:
-        source_label = "FEMA WEA"
-    else:
-        source_label = "GlobalEAS"
+    source_order = ["FEMA EAS", "FEMA WEA", "GlobalEAS"]
+    ordered_sources = [
+        source for source in source_order
+        if source in sources
+    ]
+    source_label = " + ".join(ordered_sources) or "Unknown source"
 
     if alert.get("sent_dt"):
         issued = alert["sent_dt"].astimezone(
@@ -925,8 +941,7 @@ def build_email(alert):
     msg = EmailMessage()
 
     msg["Subject"] = (
-        f"IPAWS Monitor - {source_label} - "
-        f"{code} - {state_text} - {issued_text}"
+        f"IPAWS Monitor - {code} - {state_text} - {issued_text}"
     )
 
     msg["From"] = formataddr(
@@ -968,7 +983,6 @@ def send_email(alert):
 
 def check_once():
     now = datetime.now(timezone.utc)
-
     cutoff = now - timedelta(hours=LOOKBACK_HOURS)
 
     alerts = fetch_all_alerts()
@@ -981,15 +995,18 @@ def check_once():
     ignored_old = 0
 
     global_eas_count = 0
+    fema_eas_count = 0
     fema_wea_count = 0
     combined_source_count = 0
 
     for alert in alerts:
-
         sources = alert.get("sources", [])
 
         if "GlobalEAS" in sources:
             global_eas_count += 1
+
+        if "FEMA EAS" in sources:
+            fema_eas_count += 1
 
         if "FEMA WEA" in sources:
             fema_wea_count += 1
@@ -1027,15 +1044,12 @@ def check_once():
     sent_count = 0
 
     for alert in recent:
-
         if was_emailed(alert["id"]):
             continue
 
         try:
             send_email(alert)
-
             record_emailed(alert)
-
             sent_count += 1
 
             log.info(
@@ -1058,8 +1072,9 @@ def check_once():
         "%d recent qualifying alerts; "
         "%d emailed; "
         "%d GlobalEAS records; "
+        "%d FEMA EAS records; "
         "%d FEMA WEA records; "
-        "%d found in both feeds; "
+        "%d found in multiple feeds; "
         "%d statewide RWTs included; "
         "%d county/local RWTs ignored; "
         "%d other-state/unknown-geography ignored; "
@@ -1068,6 +1083,7 @@ def check_once():
         len(recent),
         sent_count,
         global_eas_count,
+        fema_eas_count,
         fema_wea_count,
         combined_source_count,
         included_rwt,
@@ -1092,6 +1108,11 @@ def main():
             "Set SMTP_USERNAME and SMTP_PASSWORD before running."
         )
 
+    if FEMA_EAS_LOOKBACK_MINUTES < 1:
+        raise SystemExit(
+            "FEMA_EAS_LOOKBACK_MINUTES must be at least 1."
+        )
+
     if FEMA_WEA_LOOKBACK_MINUTES < 1:
         raise SystemExit(
             "FEMA_WEA_LOOKBACK_MINUTES must be at least 1."
@@ -1105,14 +1126,16 @@ def main():
     ).lower() in ("1", "true", "yes")
 
     log.info(
-        "Starting GlobalEAS + FEMA WEA monitor "
+        "Starting GlobalEAS + FEMA EAS + FEMA WEA monitor "
         "(all 50 U.S. states; statewide RWTs included; "
         "county/local RWTs excluded). "
-        "GlobalEAS=%s; FEMA_WEA=%s; "
-        "FEMA_WEA_LOOKBACK_MINUTES=%d; "
+        "GlobalEAS=%s; FEMA_EAS=%s; FEMA_EAS_LOOKBACK_MINUTES=%d; "
+        "FEMA_WEA=%s; FEMA_WEA_LOOKBACK_MINUTES=%d; "
         "lookback=%.2f hours; interval=%d sec; mode=%s; "
         "GitHub Run=#%s; Attempt=%s",
         GLOBALEAS_FEED_URL,
+        "enabled" if FEMA_EAS_ENABLED else "disabled",
+        FEMA_EAS_LOOKBACK_MINUTES,
         "enabled" if FEMA_WEA_ENABLED else "disabled",
         FEMA_WEA_LOOKBACK_MINUTES,
         LOOKBACK_HOURS,
