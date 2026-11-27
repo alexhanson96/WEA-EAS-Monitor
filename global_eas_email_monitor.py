@@ -19,6 +19,8 @@ Duplicate handling:
   - CAP identifiers are used to deduplicate alerts across all feeds.
   - If an alert appears in multiple feeds during the same cycle, it generates
     one email identifying every source that carried it.
+  - When a duplicate appears in FEMA and GlobalEAS, FEMA's CAP record supplies
+    the alert details in the email; the body still lists all matching sources.
 
 FEMA endpoints:
   EAS:      https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/eas/recent/
@@ -816,6 +818,12 @@ def fetch_all_alerts():
 
     combined = {}
 
+    def is_fema_record(alert):
+        return any(
+            source.startswith("FEMA ")
+            for source in alert.get("sources", [])
+        )
+
     for alert in collected:
         alert_id = alert["id"]
 
@@ -825,12 +833,26 @@ def fetch_all_alerts():
 
         existing = combined[alert_id]
 
+        # Preserve every feed that carried this CAP identifier.
+        all_sources = list(existing.get("sources", []))
         for source in alert.get("sources", []):
-            if source not in existing["sources"]:
-                existing["sources"].append(source)
+            if source not in all_sources:
+                all_sources.append(source)
 
-        if not existing.get("url") and alert.get("url"):
-            existing["url"] = alert["url"]
+        # Prefer FEMA's channel-specific CAP record over GlobalEAS when
+        # both feeds carry the same identifier. This ensures the email's
+        # alert details come from FEMA while retaining all source labels.
+        if is_fema_record(alert) and not is_fema_record(existing):
+            preferred_record = dict(alert)
+            preferred_record["sources"] = all_sources
+            combined[alert_id] = preferred_record
+        else:
+            existing["sources"] = all_sources
+
+            # When multiple FEMA feeds match, keep the first FEMA record
+            # (FEMA EAS is fetched before FEMA WEA).
+            if not existing.get("url") and alert.get("url"):
+                existing["url"] = alert["url"]
 
     log.info(
         "Combined feed results: %d retrieved records; "
