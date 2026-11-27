@@ -1,3 +1,4 @@
+
 name: GlobalEAS Alert Monitor
 
 on:
@@ -47,6 +48,8 @@ jobs:
           LOOKBACK_HOURS: "2"
           CHECK_EVERY_SECONDS: "300"
           GLOBALEAS_FEED_URL: https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/feed
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
           SMTP_HOST: smtp.gmail.com
           SMTP_PORT: "587"
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
