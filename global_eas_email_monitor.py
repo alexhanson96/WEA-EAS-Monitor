@@ -414,6 +414,7 @@ def parse_cap(xml_bytes, source_url, entry_id=""):
             "category": all_text(info, "category"),
             "event": first_text(info, "event"),
             "responseType": all_text(info, "responseType"),
+            "audience": first_text(info, "audience"),
             "urgency": first_text(info, "urgency"),
             "severity": first_text(info, "severity"),
             "certainty": first_text(info, "certainty"),
@@ -462,6 +463,20 @@ def parse_cap(xml_bytes, source_url, entry_id=""):
 
             row["areas"].append(area_row)
 
+        # Preserve descriptive CAP resource metadata without embedding
+        # potentially large derefUri payloads in the email.
+        row["resources"] = []
+        for resource in children(info, "resource"):
+            resource_row = {
+                "resourceDesc": first_text(resource, "resourceDesc"),
+                "mimeType": first_text(resource, "mimeType"),
+                "size": first_text(resource, "size"),
+                "uri": first_text(resource, "uri"),
+                "digest": first_text(resource, "digest"),
+            }
+            if any(resource_row.values()):
+                row["resources"].append(resource_row)
+
         info_rows.append(row)
 
     same_codes = [
@@ -504,6 +519,7 @@ def parse_cap(xml_bytes, source_url, entry_id=""):
         "source": first_text(root, "source"),
         "restriction": first_text(root, "restriction"),
         "addresses": first_text(root, "addresses"),
+        "note": first_text(root, "note"),
         "references": first_text(root, "references"),
         "incidents": first_text(root, "incidents"),
         "event_codes": event_codes,
@@ -869,69 +885,121 @@ def fetch_all_alerts():
 # EMAIL FORMATTING
 # ------------------------------------------------------------
 
+def _add_email_field(lines, label, value):
+    """Append a readable field only when it contains useful content."""
+    if value is None:
+        return
+    if isinstance(value, (list, tuple, set)):
+        value = ", ".join(
+            str(item).strip()
+            for item in value
+            if item is not None and str(item).strip()
+        )
+    value = str(value).strip()
+    if value:
+        lines.append(f"{label}: {value}")
+
+
+def _format_code_items(items):
+    """Render CAP name/value pairs without raw JSON."""
+    rendered = []
+    for item in items or []:
+        if isinstance(item, dict):
+            name = str(item.get("valueName", "")).strip()
+            value = str(item.get("value", "")).strip()
+        else:
+            try:
+                name, value = item
+                name = str(name).strip()
+                value = str(value).strip()
+            except (TypeError, ValueError):
+                continue
+        if not name and not value:
+            continue
+        rendered.append(f"{name}: {value}" if name else value)
+    return "; ".join(rendered)
+
+
 def alert_lines(alert):
-    source_text = ", ".join(
-        alert.get("sources", [])
-    ) or "Unknown"
+    """Build a readable email and omit all empty CAP fields."""
+    source_text = ", ".join(alert.get("sources", [])) or "Unknown"
+    lines = ["IPAWS ALERT", "===========", ""]
+    _add_email_field(lines, "Monitoring source(s)", source_text)
 
-    lines = [
-        f"Monitoring source(s): {source_text}",
-        f"CAP identifier: {alert['id']}",
-        f"Sender: {alert['sender']}",
-        f"Sent (UTC): {alert['sent']}",
-        f"Status: {alert['status']}",
-        f"Message type: {alert['msgType']}",
-        f"Scope: {alert['scope']}",
-        f"SAME event code: {alert['same_event_code'] or '(not present)'}",
-        (
-            "Other CAP event codes: "
-            + json.dumps(alert["event_codes"], ensure_ascii=False)
-        ),
-        f"Source URL: {alert['url']}",
-        "",
-    ]
+    lines.extend(["", "ALERT DETAILS", "-------------"])
+    _add_email_field(lines, "CAP identifier", alert.get("id"))
+    _add_email_field(lines, "Sender", alert.get("sender"))
+    _add_email_field(lines, "Sent (UTC)", alert.get("sent"))
+    _add_email_field(lines, "Status", alert.get("status"))
+    _add_email_field(lines, "Message type", alert.get("msgType"))
+    _add_email_field(lines, "Scope", alert.get("scope"))
+    _add_email_field(lines, "Source", alert.get("source"))
+    _add_email_field(lines, "Restriction", alert.get("restriction"))
+    _add_email_field(lines, "Addresses", alert.get("addresses"))
+    _add_email_field(lines, "Note", alert.get("note"))
+    _add_email_field(lines, "References", alert.get("references"))
+    _add_email_field(lines, "Incidents", alert.get("incidents"))
+    _add_email_field(lines, "SAME event code", alert.get("same_event_code"))
+    _add_email_field(
+        lines, "Other CAP codes",
+        _format_code_items(alert.get("event_codes", []))
+    )
+    _add_email_field(lines, "CAP document", alert.get("url"))
 
-    for i, info in enumerate(alert["info"], 1):
-        lines.extend([
-            f"INFO BLOCK {i}",
-            f"Language: {info['language']}",
-            f"Category: {', '.join(info['category'])}",
-            f"Event: {info['event']}",
-            f"Headline: {info['headline']}",
-            f"Urgency: {info['urgency']}",
-            f"Severity: {info['severity']}",
-            f"Certainty: {info['certainty']}",
-            f"Effective: {info['effective']}",
-            f"Onset: {info['onset']}",
-            f"Expires: {info['expires']}",
-            f"Sender name: {info['senderName']}",
-            f"Description: {info['description']}",
-            f"Instruction: {info['instruction']}",
-            f"Web: {info['web']}",
-            f"Contact: {info['contact']}",
-            (
-                "Event codes: "
-                + json.dumps(info["eventCodes"], ensure_ascii=False)
-            ),
-            (
-                "Parameters: "
-                + json.dumps(info["parameters"], ensure_ascii=False)
-            ),
-            (
-                "Areas/geocodes: "
-                + json.dumps(info["areas"], ensure_ascii=False)
-            ),
-            "",
-        ])
+    for i, info in enumerate(alert.get("info", []), 1):
+        lines.extend(["", f"ALERT INFORMATION {i}", "--------------------"])
+        _add_email_field(lines, "Language", info.get("language"))
+        _add_email_field(lines, "Category", info.get("category"))
+        _add_email_field(lines, "Event", info.get("event"))
+        _add_email_field(lines, "Response type", info.get("responseType"))
+        _add_email_field(lines, "Audience", info.get("audience"))
+        _add_email_field(lines, "Headline", info.get("headline"))
+        _add_email_field(lines, "Urgency", info.get("urgency"))
+        _add_email_field(lines, "Severity", info.get("severity"))
+        _add_email_field(lines, "Certainty", info.get("certainty"))
+        _add_email_field(lines, "Effective", info.get("effective"))
+        _add_email_field(lines, "Onset", info.get("onset"))
+        _add_email_field(lines, "Expires", info.get("expires"))
+        _add_email_field(lines, "Sender name", info.get("senderName"))
+        _add_email_field(lines, "Description", info.get("description"))
+        _add_email_field(lines, "Instruction", info.get("instruction"))
+        _add_email_field(lines, "Web", info.get("web"))
+        _add_email_field(lines, "Contact", info.get("contact"))
+        _add_email_field(
+            lines, "Event codes",
+            _format_code_items(info.get("eventCodes", []))
+        )
+        _add_email_field(
+            lines, "Parameters",
+            _format_code_items(info.get("parameters", []))
+        )
 
-    lines.extend([
-        "",
-        "----------------------------------------",
-        "MONITOR DIAGNOSTICS",
-        f"GitHub Actions Run: #{GITHUB_RUN_NUMBER}",
-        f"Run Attempt: {GITHUB_RUN_ATTEMPT}",
-    ])
+        areas = info.get("areas", [])
+        for area_index, area in enumerate(areas, 1):
+            area_label = "Area" if len(areas) == 1 else f"Area {area_index}"
+            _add_email_field(lines, area_label, area.get("areaDesc"))
+            _add_email_field(
+                lines, "Geocodes",
+                _format_code_items(area.get("geocodes", []))
+            )
+            _add_email_field(
+                lines, "Polygons", "; ".join(area.get("polygons", []) or [])
+            )
+            _add_email_field(
+                lines, "Circles", "; ".join(area.get("circles", []) or [])
+            )
 
+        for resource_index, resource in enumerate(info.get("resources", []), 1):
+            lines.extend(["", f"RESOURCE {resource_index}"])
+            _add_email_field(lines, "Description", resource.get("resourceDesc"))
+            _add_email_field(lines, "MIME type", resource.get("mimeType"))
+            _add_email_field(lines, "Size (bytes)", resource.get("size"))
+            _add_email_field(lines, "URI", resource.get("uri"))
+            _add_email_field(lines, "Digest", resource.get("digest"))
+
+    lines.extend(["", "MONITOR DIAGNOSTICS", "-------------------"])
+    _add_email_field(lines, "GitHub Actions run", f"#{GITHUB_RUN_NUMBER}")
+    _add_email_field(lines, "Run attempt", GITHUB_RUN_ATTEMPT)
     return "\n".join(lines)
 
 
