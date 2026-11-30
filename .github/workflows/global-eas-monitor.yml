@@ -63,7 +63,7 @@ jobs:
           EMAIL_FROM: ${{ secrets.SMTP_USERNAME }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
 
-          MN_ALERT_EMAIL_TO: ${{ vars.MN_ALERT_EMAIL_TO }}
+          MN_ALERT_EMAIL_TO: ${{ secrets.MN_ALERT_EMAIL_TO }}
 
           LOG_LEVEL: INFO
 
