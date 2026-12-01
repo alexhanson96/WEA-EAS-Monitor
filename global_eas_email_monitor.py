@@ -709,6 +709,34 @@ def _format_code_items(items):
     return "; ".join(rendered)
 
 
+def _add_parameter_fields(lines, parameters):
+    """Render each CAP parameter on its own line for easier reading."""
+    rendered = []
+
+    for item in parameters or []:
+        if isinstance(item, dict):
+            name = str(item.get("valueName", "")).strip()
+            value = str(item.get("value", "")).strip()
+        else:
+            try:
+                name, value = item
+                name = str(name).strip()
+                value = str(value).strip()
+            except (TypeError, ValueError):
+                continue
+
+        if name and value:
+            rendered.append(f"  {name}: {value}")
+        elif name:
+            rendered.append(f"  {name}")
+        elif value:
+            rendered.append(f"  {value}")
+
+    if rendered:
+        lines.append("Parameters:")
+        lines.extend(rendered)
+
+
 def alert_lines(alert):
     source_text = ", ".join(alert.get("sources", [])) or "Unknown"
     lines = ["IPAWS ALERT", "===========", ""]
@@ -762,9 +790,7 @@ def alert_lines(alert):
         _add_email_field(
             lines, "Event codes", _format_code_items(info.get("eventCodes", []))
         )
-        _add_email_field(
-            lines, "Parameters", _format_code_items(info.get("parameters", []))
-        )
+        _add_parameter_fields(lines, info.get("parameters", []))
 
         areas = info.get("areas", [])
         for area_index, area in enumerate(areas, 1):
