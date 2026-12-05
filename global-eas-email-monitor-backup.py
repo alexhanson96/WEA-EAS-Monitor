@@ -3,12 +3,19 @@
 GlobalEAS + FEMA IPAWS EAS + FEMA PublicWEA CAP Email Monitor.
 
 Monitors GlobalEAS CAR, FEMA IPAWS EAS, and FEMA PublicWEA.
-All 50 U.S. states are considered. Non-RWT alerts require a recognized
-U.S. state geocode. RWT alerts are included only when explicitly statewide.
+
+Only these seven states are eligible for email delivery:
+Minnesota, Wisconsin, Iowa, Illinois, North Dakota, South Dakota,
+and Michigan.
+
+Non-RWT alerts require a recognized geocode in one of those states.
+RWT alerts are included only when explicitly statewide within one
+of the seven monitored states.
 
 Delivery:
   - Every qualifying alert goes to EMAIL_TO (the existing primary address).
-  - Qualifying alerts affecting Minnesota also go to MN_ALERT_EMAIL_TO.
+  - Qualifying non-RWT alerts affecting Minnesota also go to MN_ALERT_EMAIL_TO.
+  - Minnesota RWTs are excluded from the Minnesota-only copy.
   - Primary and Minnesota deliveries are tracked independently in SQLite.
 
 Duplicate handling:
@@ -30,6 +37,7 @@ import os
 import re
 import time
 import hashlib
+import json
 import sqlite3
 import smtplib
 import logging
@@ -116,6 +124,14 @@ US_STATE_FIPS = {
     "48": "Texas", "49": "Utah", "50": "Vermont",
     "51": "Virginia", "53": "Washington", "54": "West Virginia",
     "55": "Wisconsin", "56": "Wyoming",
+}
+
+# Only alerts affecting these seven states qualify for email delivery.
+# FIPS codes:
+# Illinois 17, Iowa 19, Michigan 26, Minnesota 27,
+# North Dakota 38, South Dakota 46, Wisconsin 55.
+ALLOWED_STATE_FIPS = {
+    "17", "19", "26", "27", "38", "46", "55"
 }
 
 logging.basicConfig(
@@ -206,6 +222,15 @@ def init_db():
                 PRIMARY KEY (alert_id, recipient_key)
             )
         """)
+        # Retain parsed CAP content so later cancellation messages can include
+        # the full text of the alert they reference.
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS alert_archive (
+                alert_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                archived_at TEXT NOT NULL
+            )
+        """)
         db.commit()
 
 
@@ -243,6 +268,78 @@ def record_delivery(alert_id, recipient_key):
             (alert_id, recipient_key, datetime.now(timezone.utc).isoformat()),
         )
         db.commit()
+
+
+def archive_alert(alert):
+    """Persist the parsed CAP alert for future cancellation lookups."""
+    payload = dict(alert)
+    payload.pop("cancelled_originals", None)
+    payload["sent_dt"] = (
+        payload["sent_dt"].isoformat() if payload.get("sent_dt") else None
+    )
+    with sqlite3.connect(DATABASE_FILE) as db:
+        db.execute(
+            """
+            INSERT INTO alert_archive (alert_id, payload_json, archived_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(alert_id) DO UPDATE SET
+                payload_json=excluded.payload_json
+            """,
+            (
+                alert["id"],
+                json.dumps(payload, ensure_ascii=False),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        db.commit()
+
+
+def get_archived_alert(alert_id):
+    with sqlite3.connect(DATABASE_FILE) as db:
+        row = db.execute(
+            "SELECT payload_json FROM alert_archive WHERE alert_id=?",
+            (alert_id,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        alert = json.loads(row[0])
+        alert["sent_dt"] = parse_dt(alert.get("sent_dt"))
+        return alert
+    except (TypeError, ValueError, json.JSONDecodeError):
+        log.exception("Could not read archived CAP alert %s.", alert_id)
+        return None
+
+
+def cancellation_reference_ids(alert):
+    """Extract CAP identifiers from sender,identifier,sent reference tuples."""
+    if (alert.get("msgType") or "").strip().lower() != "cancel":
+        return []
+    identifiers = []
+    for reference in (alert.get("references") or "").split():
+        parts = reference.split(",", 2)
+        if len(parts) == 3 and parts[1] and parts[1] not in identifiers:
+            identifiers.append(parts[1])
+    return identifiers
+
+
+def attach_cancelled_originals(alert, current_alerts_by_id=None):
+    """Attach referenced original CAP alerts, preferring this poll's records."""
+    originals = []
+    current_alerts_by_id = current_alerts_by_id or {}
+    for referenced_id in cancellation_reference_ids(alert):
+        original = current_alerts_by_id.get(referenced_id)
+        if original is None:
+            original = get_archived_alert(referenced_id)
+        if original is not None:
+            originals.append(original)
+        else:
+            log.warning(
+                "Cancellation %s references %s, but the original CAP content "
+                "is not in the local archive.",
+                alert.get("id"), referenced_id,
+            )
+    alert["cancelled_originals"] = originals
 
 
 # ------------------------------------------------------------
@@ -444,7 +541,12 @@ def alert_state_names(alert):
 
 
 def is_us_state_alert(alert):
-    return bool(alert_state_names(alert))
+    """Return True only if the alert affects one of the seven monitored states."""
+    for item in alert.get("geocodes", []):
+        state_fips, _county_fips = geocode_state_and_county(item)
+        if state_fips in ALLOWED_STATE_FIPS:
+            return True
+    return False
 
 
 def is_statewide_us_alert(alert):
@@ -690,6 +792,66 @@ def _format_code_items(items):
     return "; ".join(rendered)
 
 
+def _add_parameter_fields(lines, parameters):
+    """Render each CAP parameter on its own line for easier reading."""
+    rendered = []
+
+    for item in parameters or []:
+        if isinstance(item, dict):
+            name = str(item.get("valueName", "")).strip()
+            value = str(item.get("value", "")).strip()
+        else:
+            try:
+                name, value = item
+                name = str(name).strip()
+                value = str(value).strip()
+            except (TypeError, ValueError):
+                continue
+
+        if name and value:
+            rendered.append(f"  {name}: {value}")
+        elif name:
+            rendered.append(f"  {name}")
+        elif value:
+            rendered.append(f"  {value}")
+
+    if rendered:
+        lines.append("Parameters:")
+        lines.extend(rendered)
+
+
+def cancelled_original_lines(original):
+    """Format the human-readable portion of a cancelled original alert."""
+    lines = [
+        "",
+        "FOR REFERENCE - ORIGINAL MESSAGE THAT IS NOW CANCELLED",
+        "------------------------------------------------------",
+    ]
+    _add_email_field(lines, "Original CAP identifier", original.get("id"))
+    _add_email_field(lines, "Original sender", original.get("sender"))
+    _add_email_field(lines, "Original issued", original.get("sent"))
+    _add_email_field(lines, "Original event code", original.get("same_event_code"))
+    for index, info in enumerate(original.get("info", []), 1):
+        lines.extend(["", f"ORIGINAL ALERT INFORMATION {index}",
+                      "----------------------------"])
+        for label, key in (
+            ("Event", "event"),
+            ("Headline", "headline"),
+            ("Description", "description"),
+            ("Instruction", "instruction"),
+            ("Effective", "effective"),
+            ("Expires", "expires"),
+            ("Response type", "responseType"),
+        ):
+            _add_email_field(lines, label, info.get(key))
+        for area_index, area in enumerate(info.get("areas", []), 1):
+            area_label = "Original affected area"
+            if len(info.get("areas", [])) > 1:
+                area_label += f" {area_index}"
+            _add_email_field(lines, area_label, area.get("areaDesc"))
+    return lines
+
+
 def alert_lines(alert):
     source_text = ", ".join(alert.get("sources", [])) or "Unknown"
     lines = ["IPAWS ALERT", "===========", ""]
@@ -743,9 +905,7 @@ def alert_lines(alert):
         _add_email_field(
             lines, "Event codes", _format_code_items(info.get("eventCodes", []))
         )
-        _add_email_field(
-            lines, "Parameters", _format_code_items(info.get("parameters", []))
-        )
+        _add_parameter_fields(lines, info.get("parameters", []))
 
         areas = info.get("areas", [])
         for area_index, area in enumerate(areas, 1):
@@ -772,6 +932,24 @@ def alert_lines(alert):
     lines.extend(["", "MONITOR DIAGNOSTICS", "-------------------"])
     _add_email_field(lines, "GitHub Actions run", f"#{GITHUB_RUN_NUMBER}")
     _add_email_field(lines, "Run attempt", GITHUB_RUN_ATTEMPT)
+
+    cancelled_originals = alert.get("cancelled_originals", [])
+    if (alert.get("msgType") or "").strip().lower() == "cancel":
+        if cancelled_originals:
+            lines.extend([
+                "",
+                "PLEASE SCROLL DOWN TO SEE THE ORIGINAL MESSAGE THAT WAS CANCELLED.",
+            ])
+            for original in cancelled_originals:
+                lines.extend(cancelled_original_lines(original))
+        else:
+            lines.extend([
+                "",
+                "ORIGINAL MESSAGE NOT AVAILABLE",
+                "The cancellation references an earlier CAP message, but its "
+                "content was not available in this monitor's local archive.",
+            ])
+
     return "\n".join(lines)
 
 
@@ -831,6 +1009,15 @@ def check_once():
     cutoff = now - timedelta(hours=LOOKBACK_HOURS)
     alerts = fetch_all_alerts()
 
+    # Save every retrieved CAP record before applying delivery filters. A
+    # cancellation can then look up the original even if it is not itself
+    # eligible for delivery in the current cycle.
+    current_alerts_by_id = {item["id"]: item for item in alerts}
+    for item in alerts:
+        archive_alert(item)
+    for item in alerts:
+        attach_cancelled_originals(item, current_alerts_by_id)
+
     recent = []
     included_rwt = 0
     ignored_rwt_county = 0
@@ -858,7 +1045,10 @@ def check_once():
     for alert in alerts:
         if not is_us_state_alert(alert):
             ignored_other_geography += 1
-            log_alert_discovery(alert, "IGNORED - no recognized U.S. state geocode")
+            log_alert_discovery(
+                alert,
+                "IGNORED - no monitored-state geocode"
+            )
             continue
 
         if is_rwt_alert(alert):
@@ -883,6 +1073,7 @@ def check_once():
     for alert in recent:
         alert_id = alert["id"]
         is_mn = is_minnesota_alert(alert)
+        is_rwt = is_rwt_alert(alert)
 
         # Preserve the existing primary delivery behavior.
         if was_emailed(alert_id):
@@ -904,7 +1095,11 @@ def check_once():
         # MN copy is tracked independently. If primary delivery succeeded
         # previously but MN delivery did not, the MN copy can still be sent.
         mn_decision = "not Minnesota"
-        if is_mn and MN_ALERT_EMAIL_TO:
+        if is_mn and is_rwt:
+            # RWTs may still go to the primary recipient, but never to the
+            # separate Minnesota-only recipient.
+            mn_decision = "Minnesota RWT excluded from MN-only email"
+        elif is_mn and MN_ALERT_EMAIL_TO:
             recipient_key = MN_ALERT_EMAIL_TO.casefold()
             if MN_ALERT_EMAIL_TO.casefold() == EMAIL_TO.casefold():
                 mn_decision = "MN address matches primary; no second copy"
@@ -969,7 +1164,9 @@ def main():
 
     log.info(
         "Starting GlobalEAS + FEMA EAS + FEMA WEA monitor "
-        "(all 50 U.S. states; statewide RWTs included; county/local RWTs excluded). "
+        "(MN, WI, IA, IL, ND, SD, MI only; statewide RWTs included for "
+        "primary delivery; Minnesota-only copies exclude all RWTs; "
+        "county/local RWTs excluded). "
         "GlobalEAS=%s; FEMA_EAS=%s; FEMA_EAS_LOOKBACK_MINUTES=%d; "
         "FEMA_WEA=%s; FEMA_WEA_LOOKBACK_MINUTES=%d; "
         "lookback=%.2f hours; interval=%d sec; mode=%s; "
