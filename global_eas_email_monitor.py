@@ -852,15 +852,155 @@ def cancelled_original_lines(original):
     return lines
 
 
+def _parameter_values(parameters):
+    """Return CAP parameters as ordered (name, value) pairs."""
+    output = []
+    for item in parameters or []:
+        if isinstance(item, dict):
+            name = str(item.get("valueName", "")).strip()
+            value = str(item.get("value", "")).strip()
+        else:
+            try:
+                name, value = item
+                name, value = str(name).strip(), str(value).strip()
+            except (TypeError, ValueError):
+                continue
+        if name or value:
+            output.append((name, value))
+    return output
+
+
+def _format_cap_local_time(value):
+    """Format CAP timestamps in Central Time, retaining the supplied precision."""
+    dt = parse_dt(value)
+    if not dt:
+        return value or ""
+    return dt.astimezone(ZoneInfo("America/Chicago")).strftime("%Y-%m-%dT%H:%M:%S CT")
+
+
+def _blockchannel_description(channel):
+    descriptions = {
+        "NWEM": "not sent to NOAA Weather Radio",
+        "EAS": "not sent to the Emergency Alert System",
+        "CMAS": "not sent to Wireless Emergency Alerts",
+        "PUBLIC": "not distributed through the IPAWS public channel",
+    }
+    code = str(channel or "").strip().upper()
+    return f"{code} - {descriptions[code]}" if code in descriptions else code
+
+
+def _event_code_summary(alert, info):
+    event = info.get("event") or "Unspecified event"
+    codes = _format_code_items(info.get("eventCodes", []))
+    if not codes and alert.get("same_event_code"):
+        codes = f"SAME: {alert['same_event_code']}"
+    return f"{event} / {codes}" if codes else event
+
+
+def _alert_information_lines(alert, info, index, total):
+    heading = "ALERT INFORMATION" if total == 1 else f"ALERT INFORMATION {index}"
+    lines = ["", heading, "--------------------"]
+    _add_email_field(lines, "Event / Event codes", _event_code_summary(alert, info))
+    for label, key in (
+        ("Effective", "effective"),
+        ("Onset", "onset"),
+        ("Expires", "expires"),
+        ("Sender name", "senderName"),
+    ):
+        value = info.get(key)
+        if key in ("effective", "onset", "expires") and value:
+            value = _format_cap_local_time(value)
+        _add_email_field(lines, label, value)
+
+    parameters = _parameter_values(info.get("parameters", []))
+    parameter_map = {}
+    for name, value in parameters:
+        parameter_map.setdefault(name.upper(), []).append(value)
+
+    cmam_text = next(iter(parameter_map.get("CMAMTEXT", [])), "")
+    cmam_long_text = next(iter(parameter_map.get("CMAMLONGTEXT", [])), "")
+    # For alerts without WEA-specific CMAM fields (for example, some EAS
+    # messages), preserve the CAP description/instruction as readable text.
+    text_value = cmam_text or info.get("description", "")
+    more_value = cmam_long_text or info.get("instruction", "")
+    _add_email_field(lines, "Text", text_value)
+    _add_email_field(lines, "More", more_value)
+
+    # Keep other CAP parameters, but give BLOCKCHANNEL the same plain-language
+    # explanation used by the public dashboard.
+    rendered_parameters = []
+    for name, value in parameters:
+        if name.upper() in ("CMAMTEXT", "CMAMLONGTEXT"):
+            continue
+        if name.upper() == "BLOCKCHANNEL":
+            rendered_parameters.append("BLOCKCHANNEL: "+_blockchannel_description(value))
+        elif name and value:
+            rendered_parameters.append(f"{name}: {value}")
+        elif name:
+            rendered_parameters.append(name)
+        elif value:
+            rendered_parameters.append(value)
+    if rendered_parameters:
+        lines.append("Parameters:")
+        lines.extend(rendered_parameters)
+
+    areas = info.get("areas", [])
+    for area_index, area in enumerate(areas, 1):
+        area_label = "Area" if len(areas) == 1 else f"Area {area_index}"
+        area_desc = str(area.get("areaDesc") or "").strip()
+        if area_desc and area_desc == area_desc.lower():
+            area_desc = re.sub(r"\b[a-z]", lambda match: match.group(0).upper(), area_desc)
+        _add_email_field(lines, area_label, area_desc)
+        _add_email_field(lines, "Geocodes", _format_code_items(area.get("geocodes", [])))
+        _add_email_field(lines, "Polygons", "; ".join(area.get("polygons", []) or []))
+        _add_email_field(lines, "Circles", "; ".join(area.get("circles", []) or []))
+
+    for label, key in (
+        ("Language", "language"),
+        ("Category", "category"),
+        ("Response type", "responseType"),
+        ("Urgency", "urgency"),
+        ("Severity", "severity"),
+        ("Certainty", "certainty"),
+    ):
+        _add_email_field(lines, label, info.get(key))
+    return lines
+
+
+def cancelled_original_lines(original):
+    """Format the human-readable portion of a cancelled original alert."""
+    lines = [
+        "",
+        "FOR REFERENCE - ORIGINAL MESSAGE THAT IS NOW CANCELLED",
+        "------------------------------------------------------",
+    ]
+    _add_email_field(lines, "Original CAP identifier", original.get("id"))
+    _add_email_field(lines, "Original sender", original.get("sender"))
+    _add_email_field(lines, "Original issued", _format_cap_local_time(original.get("sent")))
+    _add_email_field(lines, "Original event code", original.get("same_event_code"))
+    infos = original.get("info", [])
+    for index, info in enumerate(infos, 1):
+        lines.extend(_alert_information_lines(original, info, index, len(infos)))
+        _add_email_field(lines, "Original headline", info.get("headline"))
+        _add_email_field(lines, "Original description", info.get("description"))
+        _add_email_field(lines, "Original instructions", info.get("instruction"))
+    return lines
+
+
 def alert_lines(alert):
     source_text = ", ".join(alert.get("sources", [])) or "Unknown"
-    lines = ["IPAWS ALERT", "===========", ""]
+    lines = ["NEW IPAWS ALERT", "===============", ""]
     _add_email_field(lines, "Monitoring source(s)", source_text)
-    lines.extend(["", "ALERT DETAILS", "-------------"])
+
+    infos = alert.get("info", [])
+    for index, info in enumerate(infos, 1):
+        lines.extend(_alert_information_lines(alert, info, index, len(infos)))
+
+    lines.extend(["", "CAP ALERT DETAILS", "-----------------"])
     for label, key in (
         ("CAP identifier", "id"),
         ("Sender", "sender"),
-        ("Sent (UTC)", "sent"),
+        ("Sent", "sent"),
         ("Status", "status"),
         ("Message type", "msgType"),
         ("Scope", "scope"),
@@ -872,62 +1012,15 @@ def alert_lines(alert):
         ("Incidents", "incidents"),
         ("SAME event code", "same_event_code"),
     ):
-        _add_email_field(lines, label, alert.get(key))
+        value = alert.get(key)
+        if key == "sent" and value:
+            value = _format_cap_local_time(value)
+        _add_email_field(lines, label, value)
 
     _add_email_field(
         lines, "Other CAP codes", _format_code_items(alert.get("event_codes", []))
     )
     _add_email_field(lines, "CAP document", alert.get("url"))
-
-    for i, info in enumerate(alert.get("info", []), 1):
-        lines.extend(["", f"ALERT INFORMATION {i}", "--------------------"])
-        for label, key in (
-            ("Language", "language"),
-            ("Category", "category"),
-            ("Event", "event"),
-            ("Response type", "responseType"),
-            ("Audience", "audience"),
-            ("Headline", "headline"),
-            ("Urgency", "urgency"),
-            ("Severity", "severity"),
-            ("Certainty", "certainty"),
-            ("Effective", "effective"),
-            ("Onset", "onset"),
-            ("Expires", "expires"),
-            ("Sender name", "senderName"),
-            ("Description", "description"),
-            ("Instruction", "instruction"),
-            ("Web", "web"),
-            ("Contact", "contact"),
-        ):
-            _add_email_field(lines, label, info.get(key))
-
-        _add_email_field(
-            lines, "Event codes", _format_code_items(info.get("eventCodes", []))
-        )
-        _add_parameter_fields(lines, info.get("parameters", []))
-
-        areas = info.get("areas", [])
-        for area_index, area in enumerate(areas, 1):
-            area_label = "Area" if len(areas) == 1 else f"Area {area_index}"
-            _add_email_field(lines, area_label, area.get("areaDesc"))
-            _add_email_field(
-                lines, "Geocodes", _format_code_items(area.get("geocodes", []))
-            )
-            _add_email_field(
-                lines, "Polygons", "; ".join(area.get("polygons", []) or [])
-            )
-            _add_email_field(
-                lines, "Circles", "; ".join(area.get("circles", []) or [])
-            )
-
-        for resource_index, resource in enumerate(info.get("resources", []), 1):
-            lines.extend(["", f"RESOURCE {resource_index}"])
-            _add_email_field(lines, "Description", resource.get("resourceDesc"))
-            _add_email_field(lines, "MIME type", resource.get("mimeType"))
-            _add_email_field(lines, "Size (bytes)", resource.get("size"))
-            _add_email_field(lines, "URI", resource.get("uri"))
-            _add_email_field(lines, "Digest", resource.get("digest"))
 
     lines.extend(["", "MONITOR DIAGNOSTICS", "-------------------"])
     _add_email_field(lines, "GitHub Actions run", f"#{GITHUB_RUN_NUMBER}")
