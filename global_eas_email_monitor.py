@@ -569,6 +569,66 @@ def is_rwt_alert(alert):
     return False
 
 
+def is_nws_weather_alert(alert):
+    """
+    Identify NWS-originated weather alerts, regardless of which feed relayed
+    the CAP message.
+
+    EAS-ORG=WXR is the primary signal. When that parameter is absent, use
+    explicit NWS sender/issuer identification as a conservative fallback.
+    Event codes such as SVR or TOR alone are not sufficient to classify an
+    alert as NWS-originated.
+    """
+    if alert.get("_nws_weather_origin"):
+        return True
+
+    for info in alert.get("info", []):
+        for parameter in info.get("parameters", []):
+            name = str(parameter.get("valueName", "")).strip().upper()
+            value = str(parameter.get("value", "")).strip().upper()
+            if name == "EAS-ORG" and value == "WXR":
+                return True
+
+    # Fallback for CAP messages that omit EAS-ORG. Do not infer NWS origin
+    # from a weather event code alone.
+    sender = str(alert.get("sender") or "").strip().lower()
+    if (
+        sender.endswith("@noaa.gov")
+        or sender.endswith(".weather.gov")
+        or "nws.noaa.gov" in sender
+        or "weather.gov" in sender
+    ):
+        return True
+
+    explicit_nws_fields = []
+    for info in alert.get("info", []):
+        explicit_nws_fields.extend([
+            info.get("senderName", ""),
+            info.get("headline", ""),
+            info.get("description", ""),
+            info.get("instruction", ""),
+        ])
+
+    for value in explicit_nws_fields:
+        text = " ".join(str(value or "").lower().split())
+        if (
+            text == "national weather service"
+            or text.startswith("national weather service ")
+            or "the national weather service has issued" in text
+            or "national weather service has issued" in text
+        ):
+            return True
+
+    # A cancellation may not repeat the original alert's issuer parameters.
+    # Its referenced original is attached from the local CAP archive before
+    # delivery filtering, so use that context to suppress NWS cancellations too.
+    for original in alert.get("cancelled_originals", []):
+        if is_nws_weather_alert(original):
+            return True
+
+    return False
+
+
 def should_include_alert(alert):
     if not is_us_state_alert(alert):
         return False
@@ -735,6 +795,13 @@ def fetch_all_alerts():
             continue
 
         existing = combined[alert_id]
+        # Preserve NWS-origin classification across duplicate feed copies.
+        # FEMA details may be preferred for the email, but a GlobalEAS copy
+        # can contain the EAS-ORG=WXR marker missing from the FEMA copy.
+        nws_origin = (
+            is_nws_weather_alert(existing)
+            or is_nws_weather_alert(alert)
+        )
         all_sources = list(existing.get("sources", []))
         for source in alert.get("sources", []):
             if source not in all_sources:
@@ -743,9 +810,13 @@ def fetch_all_alerts():
         if is_fema_record(alert) and not is_fema_record(existing):
             preferred = dict(alert)
             preferred["sources"] = all_sources
+            if nws_origin:
+                preferred["_nws_weather_origin"] = True
             combined[alert_id] = preferred
         else:
             existing["sources"] = all_sources
+            if nws_origin:
+                existing["_nws_weather_origin"] = True
             if not existing.get("url") and alert.get("url"):
                 existing["url"] = alert["url"]
 
@@ -1114,6 +1185,7 @@ def check_once():
     recent = []
     included_rwt = 0
     ignored_rwt_county = 0
+    ignored_nws_weather = 0
     ignored_other_geography = 0
     ignored_old = 0
     already_primary = 0
@@ -1135,7 +1207,17 @@ def check_once():
     )
 
     # Log every unique CAP record, including ones excluded by filters.
+    # NWS-originated weather alerts are excluded before geography and
+    # recipient routing, regardless of whether GlobalEAS or FEMA relayed them.
     for alert in alerts:
+        if is_nws_weather_alert(alert):
+            ignored_nws_weather += 1
+            log_alert_discovery(
+                alert,
+                "IGNORED - NWS-originated weather alert (EAS-ORG=WXR or explicit NWS issuer)"
+            )
+            continue
+
         if not is_us_state_alert(alert):
             ignored_other_geography += 1
             log_alert_discovery(
@@ -1228,13 +1310,15 @@ def check_once():
         "%d primary emails sent; %d Minnesota copies sent; "
         "%d GlobalEAS records; %d FEMA EAS records; %d FEMA WEA records; "
         "%d found in multiple feeds; %d statewide RWTs included; "
-        "%d county/local RWTs ignored; %d other-state/unknown-geography ignored; "
+        "%d county/local RWTs ignored; %d NWS weather alerts ignored; "
+        "%d other-state/unknown-geography ignored; "
         "%d old/missing-time ignored; %d already sent to primary; "
         "%d Minnesota copies pending/attempted.",
         len(alerts), len(recent), emailed_primary, emailed_mn,
         global_eas_count, fema_eas_count, fema_wea_count,
         combined_source_count, included_rwt, ignored_rwt_county,
-        ignored_other_geography, ignored_old, already_primary, mn_pending,
+        ignored_nws_weather, ignored_other_geography, ignored_old,
+        already_primary, mn_pending,
     )
 
 
@@ -1257,8 +1341,9 @@ def main():
 
     log.info(
         "Starting GlobalEAS + FEMA EAS + FEMA WEA monitor "
-        "(MN, WI, IA, IL, ND, SD, MI only; statewide RWTs included for "
-        "primary delivery; Minnesota-only copies exclude all RWTs; "
+        "(MN, WI, IA, IL, ND, SD, MI only; NWS-originated weather alerts "
+        "excluded from all recipients; statewide RWTs included for primary "
+        "delivery; Minnesota-only copies exclude all RWTs; "
         "county/local RWTs excluded). "
         "GlobalEAS=%s; FEMA_EAS=%s; FEMA_EAS_LOOKBACK_MINUTES=%d; "
         "FEMA_WEA=%s; FEMA_WEA_LOOKBACK_MINUTES=%d; "
