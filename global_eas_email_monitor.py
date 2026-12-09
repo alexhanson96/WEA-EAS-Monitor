@@ -134,6 +134,17 @@ ALLOWED_STATE_FIPS = {
     "17", "19", "26", "27", "38", "46", "55"
 }
 
+# Additional county-only coverage for MN_ALERT_EMAIL_TO.
+# Values are (state FIPS, county FIPS); statewide state codes alone do not match.
+MN_RECIPIENT_EXTRA_COUNTIES = {
+    ("55", "109"): "St. Croix County, Wisconsin",
+    ("55", "093"): "Pierce County, Wisconsin",
+    ("55", "063"): "La Crosse County, Wisconsin",
+    ("55", "031"): "Douglas County, Wisconsin",
+    ("38", "017"): "Cass County, North Dakota",
+    ("38", "035"): "Grand Forks County, North Dakota",
+}
+
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s %(levelname)s: %(message)s",
@@ -671,6 +682,39 @@ def alert_log_location(alert):
 
 def is_minnesota_alert(alert):
     return "Minnesota" in alert_state_names(alert)
+
+
+def alert_county_fips(alert):
+    """Return explicitly targeted (state FIPS, county FIPS) pairs."""
+    matches = set()
+    for item in alert.get("geocodes", []):
+        state_fips, county_fips = geocode_state_and_county(item)
+        if state_fips and county_fips and county_fips != "000":
+            matches.add((state_fips, county_fips))
+    return matches
+
+
+def is_extra_mn_recipient_county_alert(alert):
+    """True only when CAP targeting explicitly includes a selected county."""
+    return bool(alert_county_fips(alert) & set(MN_RECIPIENT_EXTRA_COUNTIES))
+
+
+def is_mn_recipient_alert(alert):
+    """Minnesota plus the six explicitly selected neighboring counties."""
+    return is_minnesota_alert(alert) or is_extra_mn_recipient_county_alert(alert)
+
+
+def is_rmt_or_dmo_alert(alert):
+    """Detect RMT/DMO test messages from parsed SAME/event-code fields."""
+    codes = {str(alert.get("same_event_code") or "").strip().upper()}
+    for info in alert.get("info", []):
+        for code in info.get("eventCodes", []):
+            codes.add(str(code.get("value") or "").strip().upper())
+    return bool(codes & {"RMT", "DMO"})
+
+
+def is_test_alert_for_extra_counties(alert):
+    return is_rwt_alert(alert) or is_rmt_or_dmo_alert(alert)
 
 
 # ------------------------------------------------------------
@@ -1269,12 +1313,17 @@ def check_once():
 
         # MN copy is tracked independently. If primary delivery succeeded
         # previously but MN delivery did not, the MN copy can still be sent.
-        mn_decision = "not Minnesota"
-        if is_mn and is_rwt:
-            # RWTs may still go to the primary recipient, but never to the
+        mn_recipient_match = is_mn_recipient_alert(alert)
+        extra_county_match = is_extra_mn_recipient_county_alert(alert)
+        mn_decision = "not Minnesota or selected neighboring county"
+
+        if extra_county_match and not is_mn and is_test_alert_for_extra_counties(alert):
+            mn_decision = "selected-county copy excluded (RWT/RMT/DMO test)"
+        elif is_mn and is_rwt:
+            # Preserve the existing Minnesota rule: RWTs never go to the
             # separate Minnesota-only recipient.
             mn_decision = "Minnesota RWT excluded from MN-only email"
-        elif is_mn and MN_ALERT_EMAIL_TO:
+        elif mn_recipient_match and MN_ALERT_EMAIL_TO:
             recipient_key = MN_ALERT_EMAIL_TO.casefold()
             if MN_ALERT_EMAIL_TO.casefold() == EMAIL_TO.casefold():
                 mn_decision = "MN address matches primary; no second copy"
@@ -1293,14 +1342,14 @@ def check_once():
                         alert_id,
                     )
                     mn_decision = "MN EMAIL FAILED - will retry"
-        elif is_mn:
-            mn_decision = "Minnesota alert; MN_ALERT_EMAIL_TO not configured"
+        elif mn_recipient_match:
+            mn_decision = "MN recipient alert; MN_ALERT_EMAIL_TO not configured"
 
         if primary_decision == "primary already sent":
             overall = primary_decision
         else:
             overall = primary_decision
-        if is_mn:
+        if mn_recipient_match:
             overall += "; " + mn_decision
 
         log_alert_discovery(alert, overall)
@@ -1348,7 +1397,7 @@ def main():
         "GlobalEAS=%s; FEMA_EAS=%s; FEMA_EAS_LOOKBACK_MINUTES=%d; "
         "FEMA_WEA=%s; FEMA_WEA_LOOKBACK_MINUTES=%d; "
         "lookback=%.2f hours; interval=%d sec; mode=%s; "
-        "MN recipient=%s; GitHub Run=#%s; Attempt=%s",
+        "MN recipient=%s (Minnesota + six selected WI/ND counties); GitHub Run=#%s; Attempt=%s",
         GLOBALEAS_FEED_URL,
         "enabled" if FEMA_EAS_ENABLED else "disabled",
         FEMA_EAS_LOOKBACK_MINUTES,
