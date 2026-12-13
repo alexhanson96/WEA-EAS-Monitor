@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """
 GlobalEAS + FEMA IPAWS EAS + FEMA PublicWEA CAP Email Monitor.
@@ -233,8 +234,8 @@ def init_db():
                 PRIMARY KEY (alert_id, recipient_key)
             )
         """)
-        # Retain parsed CAP content so later cancellation messages can include
-        # the full text of the alert they reference.
+        # Retain parsed CAP content so later Update and Cancel messages can
+        # include the full text of the alerts they reference.
         db.execute("""
             CREATE TABLE IF NOT EXISTS alert_archive (
                 alert_id TEXT PRIMARY KEY,
@@ -282,9 +283,10 @@ def record_delivery(alert_id, recipient_key):
 
 
 def archive_alert(alert):
-    """Persist the parsed CAP alert for future cancellation lookups."""
+    """Persist the parsed CAP alert for future Update/Cancel reference lookups."""
     payload = dict(alert)
     payload.pop("cancelled_originals", None)
+    payload.pop("referenced_originals", None)
     payload["sent_dt"] = (
         payload["sent_dt"].isoformat() if payload.get("sent_dt") else None
     )
@@ -322,10 +324,12 @@ def get_archived_alert(alert_id):
         return None
 
 
-def cancellation_reference_ids(alert):
-    """Extract CAP identifiers from sender,identifier,sent reference tuples."""
-    if (alert.get("msgType") or "").strip().lower() != "cancel":
+def referenced_alert_ids(alert):
+    """Extract CAP identifiers referenced by an Update or Cancel message."""
+    msg_type = (alert.get("msgType") or "").strip().lower()
+    if msg_type not in ("update", "cancel"):
         return []
+
     identifiers = []
     for reference in (alert.get("references") or "").split():
         parts = reference.split(",", 2)
@@ -334,23 +338,31 @@ def cancellation_reference_ids(alert):
     return identifiers
 
 
-def attach_cancelled_originals(alert, current_alerts_by_id=None):
-    """Attach referenced original CAP alerts, preferring this poll's records."""
+def attach_referenced_originals(alert, current_alerts_by_id=None):
+    """
+    Attach referenced CAP alerts, preferring records from this poll.
+
+    Both CAP Update and Cancel messages can reference earlier alerts.
+    """
     originals = []
     current_alerts_by_id = current_alerts_by_id or {}
-    for referenced_id in cancellation_reference_ids(alert):
+
+    for referenced_id in referenced_alert_ids(alert):
         original = current_alerts_by_id.get(referenced_id)
+
         if original is None:
             original = get_archived_alert(referenced_id)
+
         if original is not None:
             originals.append(original)
         else:
             log.warning(
-                "Cancellation %s references %s, but the original CAP content "
+                "%s message %s references %s, but the original CAP content "
                 "is not in the local archive.",
-                alert.get("id"), referenced_id,
+                alert.get("msgType"), alert.get("id"), referenced_id,
             )
-    alert["cancelled_originals"] = originals
+
+    alert["referenced_originals"] = originals
 
 
 # ------------------------------------------------------------
@@ -630,10 +642,9 @@ def is_nws_weather_alert(alert):
         ):
             return True
 
-    # A cancellation may not repeat the original alert's issuer parameters.
-    # Its referenced original is attached from the local CAP archive before
-    # delivery filtering, so use that context to suppress NWS cancellations too.
-    for original in alert.get("cancelled_originals", []):
+    # An Update or Cancel may not repeat the original alert's issuer
+    # parameters. Use explicitly referenced originals when available.
+    for original in alert.get("referenced_originals", []):
         if is_nws_weather_alert(original):
             return True
 
@@ -935,38 +946,6 @@ def _add_parameter_fields(lines, parameters):
         lines.extend(rendered)
 
 
-def cancelled_original_lines(original):
-    """Format the human-readable portion of a cancelled original alert."""
-    lines = [
-        "",
-        "FOR REFERENCE - ORIGINAL MESSAGE THAT IS NOW CANCELLED",
-        "------------------------------------------------------",
-    ]
-    _add_email_field(lines, "Original CAP identifier", original.get("id"))
-    _add_email_field(lines, "Original sender", original.get("sender"))
-    _add_email_field(lines, "Original issued", original.get("sent"))
-    _add_email_field(lines, "Original event code", original.get("same_event_code"))
-    for index, info in enumerate(original.get("info", []), 1):
-        lines.extend(["", f"ORIGINAL ALERT INFORMATION {index}",
-                      "----------------------------"])
-        for label, key in (
-            ("Event", "event"),
-            ("Headline", "headline"),
-            ("Description", "description"),
-            ("Instruction", "instruction"),
-            ("Effective", "effective"),
-            ("Expires", "expires"),
-            ("Response type", "responseType"),
-        ):
-            _add_email_field(lines, label, info.get(key))
-        for area_index, area in enumerate(info.get("areas", []), 1):
-            area_label = "Original affected area"
-            if len(info.get("areas", [])) > 1:
-                area_label += f" {area_index}"
-            _add_email_field(lines, area_label, area.get("areaDesc"))
-    return lines
-
-
 def _parameter_values(parameters):
     """Return CAP parameters as ordered (name, value) pairs."""
     output = []
@@ -1048,7 +1027,7 @@ def _alert_information_lines(alert, info, index, total):
         if name.upper() in ("CMAMTEXT", "CMAMLONGTEXT"):
             continue
         if name.upper() == "BLOCKCHANNEL":
-            rendered_parameters.append("BLOCKCHANNEL: "+_blockchannel_description(value))
+            rendered_parameters.append("BLOCKCHANNEL: " + _blockchannel_description(value))
         elif name and value:
             rendered_parameters.append(f"{name}: {value}")
         elif name:
@@ -1082,23 +1061,45 @@ def _alert_information_lines(alert, info, index, total):
     return lines
 
 
-def cancelled_original_lines(original):
-    """Format the human-readable portion of a cancelled original alert."""
-    lines = [
-        "",
-        "FOR REFERENCE - ORIGINAL MESSAGE THAT IS NOW CANCELLED",
-        "------------------------------------------------------",
-    ]
-    _add_email_field(lines, "Original CAP identifier", original.get("id"))
-    _add_email_field(lines, "Original sender", original.get("sender"))
-    _add_email_field(lines, "Original issued", _format_cap_local_time(original.get("sent")))
-    _add_email_field(lines, "Original event code", original.get("same_event_code"))
+def referenced_original_lines(original, message_type):
+    """Format the human-readable portion of a referenced earlier alert."""
+    if message_type == "update":
+        heading = [
+            "",
+            "PREVIOUS ALERT SUPERSEDED BY THIS UPDATE",
+            "----------------------------------------",
+        ]
+        prefix = "Previous"
+    else:
+        heading = [
+            "",
+            "FOR REFERENCE - ORIGINAL MESSAGE THAT IS NOW CANCELLED",
+            "------------------------------------------------------",
+        ]
+        prefix = "Original"
+
+    lines = heading
+
+    _add_email_field(lines, f"{prefix} CAP identifier", original.get("id"))
+    _add_email_field(lines, f"{prefix} sender", original.get("sender"))
+    _add_email_field(
+        lines,
+        f"{prefix} issued",
+        _format_cap_local_time(original.get("sent")),
+    )
+    _add_email_field(
+        lines, f"{prefix} event code", original.get("same_event_code")
+    )
+
     infos = original.get("info", [])
     for index, info in enumerate(infos, 1):
-        lines.extend(_alert_information_lines(original, info, index, len(infos)))
-        _add_email_field(lines, "Original headline", info.get("headline"))
-        _add_email_field(lines, "Original description", info.get("description"))
-        _add_email_field(lines, "Original instructions", info.get("instruction"))
+        lines.extend(_alert_information_lines(
+            original, info, index, len(infos)
+        ))
+        _add_email_field(lines, f"{prefix} headline", info.get("headline"))
+        _add_email_field(lines, f"{prefix} description", info.get("description"))
+        _add_email_field(lines, f"{prefix} instructions", info.get("instruction"))
+
     return lines
 
 
@@ -1141,22 +1142,42 @@ def alert_lines(alert):
     _add_email_field(lines, "GitHub Actions run", f"#{GITHUB_RUN_NUMBER}")
     _add_email_field(lines, "Run attempt", GITHUB_RUN_ATTEMPT)
 
-    cancelled_originals = alert.get("cancelled_originals", [])
-    if (alert.get("msgType") or "").strip().lower() == "cancel":
-        if cancelled_originals:
-            lines.extend([
-                "",
-                "PLEASE SCROLL DOWN TO SEE THE ORIGINAL MESSAGE THAT WAS CANCELLED.",
-            ])
-            for original in cancelled_originals:
-                lines.extend(cancelled_original_lines(original))
+    msg_type = (alert.get("msgType") or "").strip().lower()
+    referenced_originals = alert.get("referenced_originals", [])
+
+    if msg_type in ("update", "cancel"):
+        if referenced_originals:
+            if msg_type == "update":
+                lines.extend([
+                    "",
+                    "PLEASE SCROLL DOWN TO SEE THE EARLIER ALERT "
+                    "REFERENCED BY THIS UPDATE.",
+                ])
+            else:
+                lines.extend([
+                    "",
+                    "PLEASE SCROLL DOWN TO SEE THE ORIGINAL MESSAGE "
+                    "THAT WAS CANCELLED.",
+                ])
+
+            for original in referenced_originals:
+                lines.extend(referenced_original_lines(original, msg_type))
+
         else:
-            lines.extend([
-                "",
-                "ORIGINAL MESSAGE NOT AVAILABLE",
-                "The cancellation references an earlier CAP message, but its "
-                "content was not available in this monitor's local archive.",
-            ])
+            if msg_type == "update":
+                lines.extend([
+                    "",
+                    "PREVIOUS ALERT INFORMATION NOT AVAILABLE",
+                    "This update references an earlier CAP message, but its "
+                    "content was not available in this monitor's local archive.",
+                ])
+            else:
+                lines.extend([
+                    "",
+                    "ORIGINAL MESSAGE NOT AVAILABLE",
+                    "The cancellation references an earlier CAP message, but its "
+                    "content was not available in this monitor's local archive.",
+                ])
 
     return "\n".join(lines)
 
@@ -1217,14 +1238,14 @@ def check_once():
     cutoff = now - timedelta(hours=LOOKBACK_HOURS)
     alerts = fetch_all_alerts()
 
-    # Save every retrieved CAP record before applying delivery filters. A
-    # cancellation can then look up the original even if it is not itself
-    # eligible for delivery in the current cycle.
+    # Save every retrieved CAP record before applying delivery filters. An
+    # Update or Cancel can then look up its referenced original even if that
+    # original is not itself eligible for delivery in the current cycle.
     current_alerts_by_id = {item["id"]: item for item in alerts}
     for item in alerts:
         archive_alert(item)
     for item in alerts:
-        attach_cancelled_originals(item, current_alerts_by_id)
+        attach_referenced_originals(item, current_alerts_by_id)
 
     recent = []
     included_rwt = 0
