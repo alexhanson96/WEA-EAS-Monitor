@@ -724,6 +724,21 @@ def is_rmt_or_dmo_alert(alert):
     return bool(codes & {"RMT", "DMO"})
 
 
+def is_carcap_test_alert(alert):
+    """Identify CARCAP-originated DMO, RWT, or RMT test records only."""
+    if str(alert.get("source") or "").strip().upper() != "CARCAP":
+        return False
+
+    codes = {str(alert.get("same_event_code") or "").strip().upper()}
+    for info in alert.get("info", []):
+        for code in info.get("eventCodes", []):
+            codes.add(str(code.get("value") or "").strip().upper())
+    for _name, value in alert.get("event_codes", []):
+        codes.add(str(value or "").strip().upper())
+
+    return bool(codes & {"DMO", "RWT", "RMT"})
+
+
 def is_test_alert_for_extra_counties(alert):
     return is_rwt_alert(alert) or is_rmt_or_dmo_alert(alert)
 
@@ -1251,6 +1266,7 @@ def check_once():
     included_rwt = 0
     ignored_rwt_county = 0
     ignored_nws_weather = 0
+    ignored_carcap_tests = 0
     ignored_other_geography = 0
     ignored_old = 0
     already_primary = 0
@@ -1272,9 +1288,18 @@ def check_once():
     )
 
     # Log every unique CAP record, including ones excluded by filters.
-    # NWS-originated weather alerts are excluded before geography and
-    # recipient routing, regardless of whether GlobalEAS or FEMA relayed them.
+    # CARCAP test records are suppressed independently of geography. This
+    # applies only when the CAP source is CARCAP and the event is DMO, RWT,
+    # or RMT; it does not suppress FEMA-feed tests or CARCAP emergency alerts.
     for alert in alerts:
+        if is_carcap_test_alert(alert):
+            ignored_carcap_tests += 1
+            log_alert_discovery(
+                alert,
+                "IGNORED - CARCAP test message (source=CARCAP; DMO/RWT/RMT)",
+            )
+            continue
+
         if is_nws_weather_alert(alert):
             ignored_nws_weather += 1
             log_alert_discovery(
@@ -1380,14 +1405,14 @@ def check_once():
         "%d primary emails sent; %d Minnesota copies sent; "
         "%d GlobalEAS records; %d FEMA EAS records; %d FEMA WEA records; "
         "%d found in multiple feeds; %d statewide RWTs included; "
-        "%d county/local RWTs ignored; %d NWS weather alerts ignored; "
-        "%d other-state/unknown-geography ignored; "
+        "%d county/local RWTs ignored; %d CARCAP test messages ignored; "
+        "%d NWS weather alerts ignored; %d other-state/unknown-geography ignored; "
         "%d old/missing-time ignored; %d already sent to primary; "
         "%d Minnesota copies pending/attempted.",
         len(alerts), len(recent), emailed_primary, emailed_mn,
         global_eas_count, fema_eas_count, fema_wea_count,
         combined_source_count, included_rwt, ignored_rwt_county,
-        ignored_nws_weather, ignored_other_geography, ignored_old,
+        ignored_carcap_tests, ignored_nws_weather, ignored_other_geography, ignored_old,
         already_primary, mn_pending,
     )
 
