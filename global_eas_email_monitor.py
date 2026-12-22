@@ -1120,7 +1120,17 @@ def referenced_original_lines(original, message_type):
 
 def alert_lines(alert):
     source_text = ", ".join(alert.get("sources", [])) or "Unknown"
-    lines = ["NEW IPAWS ALERT", "===============", ""]
+    msg_type = (alert.get("msgType") or "").strip().lower()
+    has_references = bool(referenced_alert_ids(alert))
+
+    lines = ["NEW IPAWS ALERT", "==============="]
+    if msg_type in ("update", "cancel") and has_references:
+        lines.extend([
+            "",
+            "NEW MESSAGE UPDATES/CANCELS EARLIER ALERT - PLEASE SCROLL DOWN "
+            "TO SEE THE ORIGINAL MESSAGE.",
+        ])
+    lines.append("")
     _add_email_field(lines, "Monitoring source(s)", source_text)
 
     infos = alert.get("info", [])
@@ -1162,19 +1172,6 @@ def alert_lines(alert):
 
     if msg_type in ("update", "cancel"):
         if referenced_originals:
-            if msg_type == "update":
-                lines.extend([
-                    "",
-                    "PLEASE SCROLL DOWN TO SEE THE EARLIER ALERT "
-                    "REFERENCED BY THIS UPDATE.",
-                ])
-            else:
-                lines.extend([
-                    "",
-                    "PLEASE SCROLL DOWN TO SEE THE ORIGINAL MESSAGE "
-                    "THAT WAS CANCELLED.",
-                ])
-
             for original in referenced_originals:
                 lines.extend(referenced_original_lines(original, msg_type))
 
