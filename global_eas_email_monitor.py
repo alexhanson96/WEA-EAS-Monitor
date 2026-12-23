@@ -43,6 +43,7 @@ import sqlite3
 import smtplib
 import logging
 import urllib.request
+import urllib.parse
 import xml.etree.ElementTree as ET
 
 from datetime import datetime, timedelta, timezone
@@ -90,6 +91,14 @@ REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "30"))
 USER_AGENT = os.getenv(
     "USER_AGENT", "GlobalEAS-FEMA-EAS-WEA-CAP-Email-Monitor/4.0"
 )
+
+# Reverse-geocode CAP polygon centers for a readable approximate locality.
+# Results are cached during each run; the original CAP coordinates are retained.
+REVERSE_GEOCODE_ENABLED = os.getenv("REVERSE_GEOCODE_ENABLED", "true").lower() in (
+    "1", "true", "yes"
+)
+REVERSE_GEOCODE_TIMEOUT = int(os.getenv("REVERSE_GEOCODE_TIMEOUT", "5"))
+REVERSE_GEOCODE_CACHE = {}
 
 SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT") or "587")
@@ -1006,6 +1015,109 @@ def _event_code_summary(alert, info):
     return f"{event} / {codes}" if codes else event
 
 
+def polygon_centroid(polygon_text):
+    """Return a simple centroid for a CAP polygon coordinate sequence."""
+    points = []
+    for pair in re.split(r"\\s+", str(polygon_text or "").strip()):
+        if not pair:
+            continue
+        parts = pair.split(",")
+        if len(parts) != 2:
+            continue
+        try:
+            lat, lon = float(parts[0]), float(parts[1])
+        except (TypeError, ValueError):
+            continue
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            points.append((lat, lon))
+    if len(points) < 3:
+        return None
+    return (
+        sum(point[0] for point in points) / len(points),
+        sum(point[1] for point in points) / len(points),
+    )
+
+
+def reverse_geocode_locality(latitude, longitude):
+    """Resolve a polygon center to an approximate city/locality when possible."""
+    if not REVERSE_GEOCODE_ENABLED:
+        return ""
+    cache_key = (round(latitude, 3), round(longitude, 3))
+    if cache_key in REVERSE_GEOCODE_CACHE:
+        return REVERSE_GEOCODE_CACHE[cache_key]
+    result = ""
+    try:
+        query = urllib.parse.urlencode({
+            "format": "jsonv2",
+            "lat": latitude,
+            "lon": longitude,
+            "zoom": 14,
+            "addressdetails": 1,
+        })
+        request = urllib.request.Request(
+            "https://nominatim.openstreetmap.org/reverse?" + query,
+            headers={"User-Agent": USER_AGENT + " (CAP polygon locality lookup)"},
+        )
+        with urllib.request.urlopen(request, timeout=REVERSE_GEOCODE_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        address = payload.get("address", {})
+        locality = (
+            address.get("city") or address.get("town") or address.get("village")
+            or address.get("municipality") or address.get("suburb")
+            or address.get("neighbourhood") or address.get("hamlet")
+        )
+        state = address.get("state", "")
+        if locality and state:
+            state_abbreviations = {
+                "Wisconsin": "WI", "Minnesota": "MN", "Iowa": "IA",
+                "Illinois": "IL", "North Dakota": "ND",
+                "South Dakota": "SD", "Michigan": "MI",
+            }
+            state_code = state_abbreviations.get(state, state)
+            result = f"{locality}, {state_code}"
+        elif locality:
+            result = locality
+    except Exception as exc:
+        log.debug("Polygon reverse-geocoding unavailable: %s", exc)
+    REVERSE_GEOCODE_CACHE[cache_key] = result
+    return result
+
+
+def same_code_geographic_interpretation(area):
+    """Explain SAME/FIPS codes that identify an entire state."""
+    interpretations = []
+    for item in area.get("geocodes", []):
+        value = re.sub(r"\\D", "", str(item.get("value", "")))
+        name = str(item.get("valueName", "")).upper()
+        state_fips = county_fips = None
+        if len(value) == 6 and value[0] == "0" and ("SAME" in name or "FIPS" in name):
+            state_fips, county_fips = value[1:3], value[3:6]
+        elif len(value) == 5 and ("SAME" in name or "FIPS" in name):
+            state_fips, county_fips = value[:2], value[2:5]
+        if state_fips in US_STATE_FIPS and county_fips == "000":
+            label = f"{name or 'SAME/FIPS'} code {item.get('value', '').strip()} identifies {US_STATE_FIPS[state_fips]} statewide"
+            if label not in interpretations:
+                interpretations.append(label)
+    return interpretations
+
+
+def area_geographic_interpretation(area):
+    """Create readable polygon and SAME-code context without replacing raw CAP data."""
+    lines = []
+    locations = []
+    for polygon in area.get("polygons", []) or []:
+        center = polygon_centroid(polygon)
+        if center:
+            locality = reverse_geocode_locality(*center)
+            if locality and locality not in locations:
+                locations.append(locality)
+    if locations:
+        lines.append("Approximate polygon location: " + "; ".join(locations))
+    for interpretation in same_code_geographic_interpretation(area):
+        lines.append("Geographic code interpretation: " + interpretation)
+    return lines
+
+
 def _alert_information_lines(alert, info, index, total):
     heading = "ALERT INFORMATION" if total == 1 else f"ALERT INFORMATION {index}"
     lines = ["", heading, "--------------------"]
@@ -1060,6 +1172,7 @@ def _alert_information_lines(alert, info, index, total):
         if area_desc and area_desc == area_desc.lower():
             area_desc = re.sub(r"\b[a-z]", lambda match: match.group(0).upper(), area_desc)
         _add_email_field(lines, area_label, area_desc)
+        lines.extend(area_geographic_interpretation(area))
         _add_email_field(lines, "Geocodes", _format_code_items(area.get("geocodes", [])))
         _add_email_field(lines, "Polygons", "; ".join(area.get("polygons", []) or []))
         _add_email_field(lines, "Circles", "; ".join(area.get("circles", []) or []))
