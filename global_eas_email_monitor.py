@@ -1355,7 +1355,6 @@ def build_email(alert, recipient):
     msg["From"] = formataddr(("IPAWS Monitor Project", EMAIL_FROM))
     msg["To"] = recipient
     msg["Date"] = formatdate(localtime=True)
-    msg.set_content(alert_lines(alert))
     return msg
 
 
@@ -1525,6 +1524,8 @@ def check_once():
     )
 
     for alert in recent:
+        if (alert.get("msgType") or "").strip().lower() == "cancel":
+            continue  # Cancel messages were handled through the original alert above.
         alert_id = alert["id"]
         is_mn = is_minnesota_alert(alert)
         is_rwt = is_rwt_alert(alert)
