@@ -1253,7 +1253,7 @@ def cancellation_email_lines(original, cancellation):
         _add_email_field(lines, "Instructions", info.get("instruction"))
     _add_email_field(lines, "Original CAP identifier", original.get("id"))
     _add_email_field(lines, "Original CAP document", original.get("url"))
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 
 def alert_lines(alert):
@@ -1345,7 +1345,13 @@ def build_email(alert, recipient):
 
     msg = EmailMessage()
     # Source is intentionally omitted from the subject; it remains in the body.
-    cancellation = alert.get("_cancellation_notice")\n    if cancellation:\n        msg["Subject"] = f"CANCELLED: {code} - {state_text} - {issued_text}"\n        msg.set_content(cancellation_email_lines(alert, cancellation))\n    else:\n        msg["Subject"] = f"IPAWS Monitor - {code} - {state_text} - {issued_text}"\n        msg.set_content(alert_lines(alert))
+    cancellation = alert.get("_cancellation_notice")
+    if cancellation:
+        msg["Subject"] = f"CANCELLED: {code} - {state_text} - {issued_text}"
+        msg.set_content(cancellation_email_lines(alert, cancellation))
+    else:
+        msg["Subject"] = f"IPAWS Monitor - {code} - {state_text} - {issued_text}"
+        msg.set_content(alert_lines(alert))
     msg["From"] = formataddr(("IPAWS Monitor Project", EMAIL_FROM))
     msg["To"] = recipient
     msg["Date"] = formatdate(localtime=True)
