@@ -1231,6 +1231,31 @@ def referenced_original_lines(original, message_type):
     return lines
 
 
+def cancellation_email_lines(original, cancellation):
+    """Build a concise cancellation notice using the original alert details."""
+    lines = [
+        "ALERT CANCELLED", "===============", "",
+        "THIS ALERT WAS CANCELLED BEFORE ITS SCHEDULED EXPIRATION.",
+        "The issuing agency cancelled this alert. It is no longer in effect.",
+        "", "CANCELLATION DETAILS", "--------------------",
+    ]
+    _add_email_field(lines, "Cancelled at", _format_cap_local_time(cancellation.get("sent")))
+    _add_email_field(lines, "Cancellation CAP identifier", cancellation.get("id"))
+    _add_email_field(lines, "Cancellation source(s)", ", ".join(cancellation.get("sources", [])))
+    lines.extend(["", "ORIGINAL ALERT DETAILS", "----------------------"])
+    _add_email_field(lines, "Event code", original.get("same_event_code"))
+    _add_email_field(lines, "Sender", original.get("sender"))
+    _add_email_field(lines, "Originally issued", _format_cap_local_time(original.get("sent")))
+    for index, info in enumerate(original.get("info", []), 1):
+        lines.extend(_alert_information_lines(original, info, index, len(original.get("info", []))))
+        _add_email_field(lines, "Headline", info.get("headline"))
+        _add_email_field(lines, "Description", info.get("description"))
+        _add_email_field(lines, "Instructions", info.get("instruction"))
+    _add_email_field(lines, "Original CAP identifier", original.get("id"))
+    _add_email_field(lines, "Original CAP document", original.get("url"))
+    return "\\n".join(lines)
+
+
 def alert_lines(alert):
     source_text = ", ".join(alert.get("sources", [])) or "Unknown"
     msg_type = (alert.get("msgType") or "").strip().lower()
@@ -1320,7 +1345,7 @@ def build_email(alert, recipient):
 
     msg = EmailMessage()
     # Source is intentionally omitted from the subject; it remains in the body.
-    msg["Subject"] = f"IPAWS Monitor - {code} - {state_text} - {issued_text}"
+    cancellation = alert.get("_cancellation_notice")\n    if cancellation:\n        msg["Subject"] = f"CANCELLED: {code} - {state_text} - {issued_text}"\n        msg.set_content(cancellation_email_lines(alert, cancellation))\n    else:\n        msg["Subject"] = f"IPAWS Monitor - {code} - {state_text} - {issued_text}"\n        msg.set_content(alert_lines(alert))
     msg["From"] = formataddr(("IPAWS Monitor Project", EMAIL_FROM))
     msg["To"] = recipient
     msg["Date"] = formatdate(localtime=True)
@@ -1396,6 +1421,54 @@ def check_once():
     combined_source_count = sum(
         1 for a in alerts if len(a.get("sources", [])) > 1
     )
+
+    # CAP Cancel messages are routed using the referenced original alert.
+    # A cancellation may not repeat the original alert's geographic codes.
+    for cancellation in alerts:
+        if (cancellation.get("msgType") or "").strip().lower() != "cancel":
+            continue
+        if not referenced_alert_ids(cancellation):
+            continue
+        originals = cancellation.get("referenced_originals", [])
+        if not originals:
+            log_alert_discovery(cancellation, "CANCELLATION NOT SENT - original alert unavailable")
+            continue
+        if not cancellation.get("sent_dt") or cancellation["sent_dt"] < cutoff:
+            log_alert_discovery(cancellation, "CANCELLATION IGNORED - outside lookback")
+            continue
+
+        for original in originals:
+            if (is_carcap_test_alert(original) or is_nws_weather_alert(original)
+                    or not is_us_state_alert(original)):
+                log_alert_discovery(cancellation, "CANCELLATION IGNORED - original not eligible")
+                continue
+            notice = dict(original)
+            notice["_cancellation_notice"] = cancellation
+            cancellation_id = cancellation["id"]
+            primary_key = EMAIL_TO.casefold()
+            if not was_delivered(cancellation_id, primary_key):
+                try:
+                    send_email(notice, EMAIL_TO)
+                    record_delivery(cancellation_id, primary_key)
+                    log_alert_discovery(cancellation, "CANCELLATION emailed to primary recipient")
+                except Exception:
+                    log.exception("Primary cancellation email failed for CAP alert %s", cancellation_id)
+
+            mn_match = is_mn_recipient_alert(original)
+            extra_county = is_extra_mn_recipient_county_alert(original)
+            if extra_county and not is_minnesota_alert(original) and is_test_alert_for_extra_counties(original):
+                continue
+            if is_minnesota_alert(original) and is_rwt_alert(original):
+                continue
+            if mn_match and MN_ALERT_EMAIL_TO:
+                mn_key = MN_ALERT_EMAIL_TO.casefold()
+                if mn_key != primary_key and not was_delivered(cancellation_id, mn_key):
+                    try:
+                        send_email(notice, MN_ALERT_EMAIL_TO)
+                        record_delivery(cancellation_id, mn_key)
+                        log_alert_discovery(cancellation, "CANCELLATION emailed to Minnesota recipient")
+                    except Exception:
+                        log.exception("Minnesota cancellation email failed for CAP alert %s", cancellation_id)
 
     # Log every unique CAP record, including ones excluded by filters.
     # CARCAP test records are suppressed independently of geography. This
