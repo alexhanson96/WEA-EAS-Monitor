@@ -1140,12 +1140,12 @@ def _alert_information_lines(alert, info, index, total):
 
     cmam_text = next(iter(parameter_map.get("CMAMTEXT", [])), "")
     cmam_long_text = next(iter(parameter_map.get("CMAMLONGTEXT", [])), "")
-    # For alerts without WEA-specific CMAM fields (for example, some EAS
-    # messages), preserve the CAP description/instruction as readable text.
+    # CAP instructions are separate from the WEA long message. For EAS
+    # alerts without a WEA text, keep the CAP description under Text.
     text_value = cmam_text or info.get("description", "")
-    more_value = cmam_long_text or info.get("instruction", "")
     _add_email_field(lines, "Text", text_value)
-    _add_email_field(lines, "More", more_value)
+    _add_email_field(lines, "More", cmam_long_text)
+    _add_email_field(lines, "Instructions", info.get("instruction", ""))
 
     # Keep other CAP parameters, but give BLOCKCHANNEL the same plain-language
     # explanation used by the public dashboard.
@@ -1226,7 +1226,6 @@ def referenced_original_lines(original, message_type):
         ))
         _add_email_field(lines, f"{prefix} headline", info.get("headline"))
         _add_email_field(lines, f"{prefix} description", info.get("description"))
-        _add_email_field(lines, f"{prefix} instructions", info.get("instruction"))
 
     return lines
 
@@ -1250,7 +1249,6 @@ def cancellation_email_lines(original, cancellation):
         lines.extend(_alert_information_lines(original, info, index, len(original.get("info", []))))
         _add_email_field(lines, "Headline", info.get("headline"))
         _add_email_field(lines, "Description", info.get("description"))
-        _add_email_field(lines, "Instructions", info.get("instruction"))
     _add_email_field(lines, "Original CAP identifier", original.get("id"))
     _add_email_field(lines, "Original CAP document", original.get("url"))
     return "\n".join(lines)
